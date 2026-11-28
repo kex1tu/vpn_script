@@ -223,7 +223,8 @@ def apply(db, domain, target, ports, xray, xhttp_port):
                 stream["xhttpSettings"] = {"path": "/api/" + secrets.token_hex(12) + "/", "mode": "stream-one"}
             flow = "xtls-rprx-vision" if role.endswith("raw") else ""
             now = int(time.time() * 1000)
-            client = {"id": str(uuid.uuid4()), "email": "vpn-script-" + role + "-" + secrets.token_hex(4), "flow": flow, "enable": True}
+            client = {"id": str(uuid.uuid4()), "email": "vpn-script-" + role + "-" + secrets.token_hex(4),
+                      "subId": secrets.token_urlsafe(18), "flow": flow, "enable": True}
             settings = {"clients": [client], "decryption": "none", "encryption": "none"}
             inbound_id = db.execute(
                 "INSERT INTO inbounds(user_id,up,down,total,remark,enable,expiry_time,listen,port,protocol,settings,stream_settings,tag,sniffing) "
@@ -233,7 +234,7 @@ def apply(db, domain, target, ports, xray, xhttp_port):
             ).lastrowid
             client_id = db.execute(
                 "INSERT INTO clients(email,uuid,flow,sub_id,enable,created_at,updated_at) VALUES(?,?,?,?,1,?,?)",
-                (client["email"], client["id"], flow, secrets.token_urlsafe(18), now, now),
+                (client["email"], client["id"], flow, client["subId"], now, now),
             ).lastrowid
             # This panel treats per-inbound flow_override as authoritative,
             # including an empty value; clients.flow alone does not enable Vision.
@@ -249,6 +250,8 @@ def apply(db, domain, target, ports, xray, xhttp_port):
                            xver=1 if role.startswith("self") else 0)
         reality.pop("dest", None)
         stream.setdefault("sockopt", {})["acceptProxyProtocol"] = True
+        if role.endswith("raw"):
+            stream["tcpSettings"] = {"acceptProxyProtocol": True}
         stream["externalProxy"] = [{"forceTls": "same", "dest": domain, "port": 443, "remark": ""}]
         db.execute("UPDATE inbounds SET stream_settings=? WHERE id=?", (json.dumps(stream), entries[role]["id"]))
     if saved:

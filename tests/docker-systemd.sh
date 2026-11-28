@@ -72,11 +72,13 @@ for os in ${QA_IMAGES:-jammy noble bookworm}; do
             /usr/local/sbin/vpn-script -ssh_confirm y >> "$output/$os-$mode.log" 2>&1
         docker exec "$server" bash /source/tests/ssh-real-systemd.sh stage 60023 >> "$output/$os-$mode.log" 2>&1
         docker exec "$server" bash /source/tests/ssh-real-systemd.sh expire-on-boot >> "$output/$os-$mode.log" 2>&1
+        docker exec "$server" bash /source/tests/db-real-systemd.sh prepare >> "$output/$os-$mode.log" 2>&1
         docker commit "$server" "$pending" >/dev/null
         snapshot=y
         stop_server
         boot "$pending"
         docker exec "$server" bash /source/tests/ssh-real-systemd.sh recovered >> "$output/$os-$mode.log" 2>&1
+        docker exec "$server" bash /source/tests/db-real-systemd.sh recovered >> "$output/$os-$mode.log" 2>&1
         stop_server
         docker image rm "$pending" >/dev/null
         snapshot=n

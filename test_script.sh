@@ -106,19 +106,28 @@ PY
     deployment_lock
     deployment_begin "$fixture/nginx.conf" "$fixture/linked.conf" "$fixture/new.conf"
     [[ "$(deployment_active)" == "$DEPLOYMENT" ]]
+    deployment_prepare_database
     [[ "$(stat -c %a "$DEPLOYMENT/x-ui.db")" == 600 ]]
     [[ "$(sqlite3 "$DEPLOYMENT/x-ui.db" 'SELECT name FROM clients')" == existing-client ]]
+    local successful="$STATE_DIR/transaction.success"
+    mkdir "$successful"
+    install -m 600 "$DEPLOYMENT/x-ui.db" "$successful/x-ui.db"
+    printf '1\n' > "$successful/version"
+    printf 'existing\n' > "$successful/database-origin"
+    printf 'complete\n' > "$successful/phase"
+    touch -d '1 day ago' "$successful/phase"
     touch "$fixture/release"
     wait "$writer_pid"
     trap - EXIT
 
-    deployment_prepare_database
-    sqlite3 -bail "$XUIDB" "UPDATE clients SET name = 'broken'"
+    sqlite3 -bail "$DEPLOYMENT/candidate/x-ui.db" "UPDATE clients SET name = 'broken'"
+    deployment_install_database
     printf 'new nginx\n' > "$fixture/nginx.conf"
     rm "$fixture/linked.conf"
     printf 'new file\n' > "$fixture/new.conf"
     deployment_rollback "$DEPLOYMENT"
     [[ ! -e "$STATE_DIR/active" && ! -e "$fixture/new.conf" ]]
+    [[ -f "$successful/x-ui.db" ]]
     [[ "$(cat "$fixture/nginx.conf")" == 'existing nginx' ]]
     [[ "$(readlink "$fixture/linked.conf")" == nginx.conf ]]
     [[ "$(cat "$fixture/foreign.conf")" == 'foreign nginx' ]]
@@ -126,19 +135,24 @@ PY
     [[ "$(sqlite3 "$XUIDB" 'PRAGMA integrity_check')" == ok ]]
     deployment_begin "$fixture/nginx.conf"
     deployment_prepare_database
-    sqlite3 -bail "$XUIDB" "UPDATE clients SET name = 'interrupted'"
+    sqlite3 -bail "$DEPLOYMENT/candidate/x-ui.db" "UPDATE clients SET name = 'interrupted'"
+    deployment_install_database
+    mv -- "$DEPLOYMENT/x-ui.db" "$fixture/good-snapshot"
+    mv -- "$DEPLOYMENT/db-directory" "$fixture/good-directory"
+    expect_failure deployment_rollback "$DEPLOYMENT"
+    [[ -f "$STATE_DIR/active" && "$(sqlite3 "$XUIDB" 'SELECT name FROM clients')" == interrupted ]]
+    printf 'corrupt snapshot\n' > "$DEPLOYMENT/x-ui.db"
+    mv -- "$fixture/good-directory" "$DEPLOYMENT/db-directory"
+    expect_failure deployment_rollback "$DEPLOYMENT"
+    mv -- "$fixture/good-snapshot" "$DEPLOYMENT/x-ui.db"
     touch "$fixture/fail-rollback"
     expect_failure deployment_rollback "$DEPLOYMENT"
     [[ -f "$STATE_DIR/active" && -f "$DEPLOYMENT/x-ui.db" ]]
-    [[ "$(sqlite3 "$DEPLOYMENT/x-ui.db" 'PRAGMA integrity_check')" == ok ]]
-    cp -- "$DEPLOYMENT/x-ui.db" "$fixture/good-snapshot"
-    printf 'corrupt snapshot\n' > "$DEPLOYMENT/x-ui.db"
-    expect_failure deployment_rollback "$DEPLOYMENT"
-    [[ -f "$STATE_DIR/active" ]]
+    [[ "$(deployment_read_phase "$DEPLOYMENT")" == db_restored ]]
     [[ "$(sqlite3 "$XUIDB" 'SELECT name FROM clients')" == existing-client ]]
-    mv -- "$fixture/good-snapshot" "$DEPLOYMENT/x-ui.db"
+    sqlite3 -bail "$XUIDB" "UPDATE clients SET name='written-after-restore'"
     deployment_rollback "$DEPLOYMENT"
-    [[ ! -f "$STATE_DIR/active" && "$(sqlite3 "$XUIDB" 'SELECT name FROM clients')" == existing-client ]]
+    [[ ! -f "$STATE_DIR/active" && "$(sqlite3 "$XUIDB" 'SELECT name FROM clients')" == written-after-restore ]]
 
     # Model an inbound and a temporary outbound UDP socket of the same core.
     # Requiring the outbound source port after restart makes recovery impossible.
@@ -161,9 +175,20 @@ test_preflight() {
     local output before after state="$QA_ROOT/preflight"
     local -a args=(-dry_run y -install n -subdomain vpn.qa.test \
         -public_ip4 192.0.2.10 -ssh_port 22 -mask_upstream http://127.0.0.1:8000)
-    mkdir -p "$state"
+    mkdir -p "$state/bin"
+    cat > "$state/bin/systemctl" <<'MOCK'
+#!/bin/bash
+if [[ "$1" == show ]]; then
+    printf 'LoadState=not-found\nNeedDaemonReload=no\n'
+    exit
+fi
+if [[ "$1" == show-environment ]]; then exit 0; fi
+exit 1
+MOCK
+    chmod 755 "$state/bin/systemctl"
+    export PATH="$state/bin:$PATH"
     cp /etc/hosts "$state/hosts.original"
-    trap 'cat "$QA_ROOT/preflight/hosts.original" > /etc/hosts; rm -f /etc/x-ui/x-ui.db /etc/nginx/conf.d/qa-foreign.conf' EXIT
+    trap 'cat "$QA_ROOT/preflight/hosts.original" > /etc/hosts; rm -f /etc/x-ui/x-ui.db /etc/nginx/conf.d/qa-foreign.conf /etc/default/x-ui' EXIT
     printf '192.0.2.10 vpn.qa.test\n' >> /etc/hosts
     printf '# foreign nginx configuration\n' > /etc/nginx/conf.d/qa-foreign.conf
     rm -f /etc/x-ui/x-ui.db /etc/x-ui/x-ui.db-wal /etc/x-ui/x-ui.db-shm
@@ -173,6 +198,11 @@ test_preflight() {
     output=$(bash "$QA_INSTALLER" "${args[@]}")
     grep -Fq 'Preflight passed for vpn.qa.test' <<< "$output"
     grep -Eq 'Legacy adoption token: [0-9a-f]{64}$' <<< "$output"
+    expect_failure env XUI_DB_FOLDER="$state" bash "$QA_INSTALLER" "${args[@]}"
+    expect_failure env XUI_DB_TYPE=postgres bash "$QA_INSTALLER" "${args[@]}"
+    printf 'XUI_DB_FOLDER=/tmp/qa-other-db\n' > /etc/default/x-ui
+    expect_failure bash "$QA_INSTALLER" "${args[@]}"
+    rm /etc/default/x-ui
     expect_failure bash "$QA_INSTALLER" "${args[@]}" -not-an-option y
     expect_failure bash "$QA_INSTALLER" "${args[@]}" -mask_upstream 'http://127.0.0.1:8000; include /tmp/bad'
     expect_failure bash "$QA_INSTALLER" "${args[@]}" -mask_upstream http://127.0.0.1:80
@@ -295,6 +325,15 @@ vless_query = parse_qs(vless.query)
 assert vless_query["path"] == ["/qa/xhttp/"] and vless_query["mode"] == ["stream-one"]
 assert json.loads(vless_query["extra"][0])["xPaddingHeader"] == "X-Demo-Guard"
 assert unquote(hy2.username) == "qa:#%@ secret" and parse_qs(hy2.query)["sni"] == ["vpn.qa.test"]
+with sqlite3.connect(database) as db:
+    db.execute("INSERT INTO client_traffics (inbound_id, email, enable) VALUES (2,'vless-test',0)")
+    db.execute("INSERT INTO clients (id,email,uuid,enable,expiry_time) VALUES (3,'available','33333333-3333-4333-8333-333333333333',1,0)")
+    db.execute("INSERT INTO client_inbounds (client_id,inbound_id) VALUES (3,1)")
+export = json.loads(subprocess.check_output(
+    [sys.executable, helper, "export", database, "vpn.qa.test", "24680"], text=True))
+selected = export["config"]["outbounds"][0]["settings"]["vnext"][0]["users"][0]["id"]
+assert selected == "33333333-3333-4333-8333-333333333333"
+assert unquote(urlsplit(export["links"][0]).username) == selected
 PY
 }
 
@@ -386,7 +425,8 @@ test_startup_interrupted_rollback_reporting() {
     touch "$fixture/state/transaction.qa12345/paths"
     touch "$fixture/state/transaction.qa12345/services"
     output=$(STATE_DIR="$fixture/state" bash "$QA_INSTALLER" -install n -mask_upstream http://127.0.0.1:8000 -subdomain vpn.qa.test 2>&1 || true)
-    grep -Fq "Rollback incomplete. Recovery data: $fixture/state/transaction.qa12345" <<< "$output"
+    grep -Fq 'Legacy database journal does not record whether activation started' <<< "$output"
+    grep -Fq "Recovery incomplete. Recovery data: $fixture/state/transaction.qa12345" <<< "$output"
 }
 
 test_xhttp_migration_no_empty_headers() {
@@ -442,61 +482,136 @@ PY
 }
 
 test_credentials_preservation_on_repeat() {
-    local fixture="$QA_ROOT/creds-test"
-    mkdir -p "$fixture/state" "$fixture/deployment/files"
-    local state_dir="$fixture/state"
-    local deployment="$fixture/deployment"
+    local fixture="$QA_ROOT/creds-test" helper
+    helper="$(dirname "$QA_INSTALLER")/lib/panel_db.py"
+    mkdir -p "$fixture"
     local xuidb="$fixture/x-ui.db"
-    python3 - "$xuidb" <<'PY'
-import sqlite3, sys
-conn = sqlite3.connect(sys.argv[1])
-conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT, password TEXT)")
-conn.execute("INSERT INTO users VALUES (1, 'myuser', 'hash')")
-conn.commit()
-PY
-    printf 'Panel URL: https://vpn.test/secret/\nUsername: myuser\nPassword: mysecretpassword\nvless://...\n' \
-        > "$state_dir/credentials"
-    chmod 600 "$state_dir/credentials"
+    XUI_DB_FOLDER="$fixture" /usr/local/x-ui/x-ui migrate >/dev/null
+    XUI_DB_FOLDER="$fixture" /usr/local/x-ui/x-ui setting -username qa-admin -password qa-current >/dev/null
+    printf 'Username: qa-admin\nPassword: qa-current\n' > "$fixture/credentials"
+    [[ "$(python3 "$helper" credentials "$xuidb" "$fixture/credentials")" == $'qa-admin\nqa-current' ]]
+    XUI_DB_FOLDER="$fixture" /usr/local/x-ui/x-ui setting -username qa-admin -password qa-rotated >/dev/null
+    [[ -z "$(python3 "$helper" credentials "$xuidb" "$fixture/credentials")" ]]
+    expect_failure python3 "$helper" credentials "$fixture/missing.db" "$fixture/credentials"
+}
 
-    local config_username="" config_password="" domain="vpn.test" panel_path="secret" links="vless://mock"
-    (
-        STATE_DIR="$state_dir"
-        DEPLOYMENT="$deployment"
-        XUIDB="$xuidb"
-        if [[ -z "$config_password" ]]; then
-            creds_source=""
-            if [[ -f "$STATE_DIR/credentials" ]]; then
-                creds_source="$STATE_DIR/credentials"
-            elif [[ -d "$DEPLOYMENT/files" && -f "$DEPLOYMENT/paths" ]]; then
-                creds_idx=$(awk -v target="$STATE_DIR/credentials" '$0 == target { print NR - 1 }' "$DEPLOYMENT/paths")
-                if [[ -n "$creds_idx" && -f "$DEPLOYMENT/files/$creds_idx" ]]; then
-                    creds_source="$DEPLOYMENT/files/$creds_idx"
-                fi
-            fi
-            if [[ -n "$creds_source" ]]; then
-                saved_user=$(sed -n -E 's/^Username:[[:space:]]*(.*)$/\1/p' "$creds_source" | head -n1 || true)
-                saved_pass=$(sed -n -E 's/^Password:[[:space:]]*(.*)$/\1/p' "$creds_source" | head -n1 || true)
-                db_user=$(sqlite3 -batch -bail -readonly "$XUIDB" 'SELECT username FROM users ORDER BY id LIMIT 1;' 2>/dev/null || true)
-                if [[ -n "$saved_user" && -n "$saved_pass" && -n "$db_user" && "$saved_user" == "$db_user" ]]; then
-                    config_username="$saved_user"
-                    config_password="$saved_pass"
-                fi
-            fi
+test_snapshot_retention() {
+    source "$QA_DEPLOYMENT"
+    STATE_DIR="$QA_ROOT/retention"
+    local state
+    mkdir -p "$STATE_DIR"/transaction.{old,new,legacy,active,rollback}
+    for state in "$STATE_DIR"/transaction.{old,new,active,rollback}; do
+        printf '1\n' > "$state/version"
+        printf 'complete\n' > "$state/phase"
+        printf 'existing\n' > "$state/database-origin"
+        printf 'snapshot' > "$state/x-ui.db"
+        touch "$state/credentials.tmp"
+    done
+    touch -d '8 days ago' "$STATE_DIR/transaction.old/phase"
+    touch -d '1 hour ago' "$STATE_DIR/transaction.new/phase"
+    printf 'rolled_back\n' > "$STATE_DIR/transaction.rollback/phase"
+    printf 'transaction.active\n' > "$STATE_DIR/active"
+    ln -s "$STATE_DIR/transaction.new" "$STATE_DIR/transaction.link"
+    deployment_prune_completed
+    [[ ! -e "$STATE_DIR/transaction.old" && -s "$STATE_DIR/transaction.new/x-ui.db" ]]
+    [[ ! -e "$STATE_DIR/transaction.rollback" ]]
+    [[ ! -e "$STATE_DIR/transaction.new/credentials.tmp" && -d "$STATE_DIR/transaction.legacy" ]]
+    [[ -e "$STATE_DIR/transaction.active/credentials.tmp" && -L "$STATE_DIR/transaction.link" ]]
+    touch -d '8 days ago' "$STATE_DIR/transaction.new/phase"
+    deployment_prune_completed
+    [[ ! -e "$STATE_DIR/transaction.new" && -d "$STATE_DIR/transaction.active" ]]
+}
+
+test_candidate_preservation() {
+    local fixture="$QA_ROOT/candidate" helper before after
+    helper="$(dirname "$QA_INSTALLER")/lib/panel_db.py"
+    mkdir -p "$fixture"
+    before="$fixture/before.db"
+    after="$fixture/after.db"
+    XUI_DB_FOLDER="$fixture" /usr/local/x-ui/x-ui setting -show >/dev/null
+    sqlite3 -bail -readonly "$fixture/x-ui.db" ".backup '$before'"
+    sqlite3 -bail "$before" <<'SQL'
+INSERT INTO users (username, password) VALUES ('qa-custom', 'fixture-hash');
+INSERT INTO settings (key, value) VALUES ('webPort', '24681'), ('webSessionTimeout', '61');
+INSERT INTO client_traffics (inbound_id, email, last_online) VALUES (0, 'qa-counters', 456);
+SQL
+    sqlite3 -bail -readonly "$before" ".backup '$after'"
+    sqlite3 -bail "$after" <<'SQL'
+UPDATE settings SET value='24682' WHERE key='webPort';
+INSERT INTO settings (key, value) VALUES ('vpnScriptInbounds', '{}');
+SQL
+    python3 "$helper" verify "$after" "$before"
+    sqlite3 -bail "$after" "UPDATE settings SET value='62' WHERE key='webSessionTimeout';"
+    expect_failure python3 "$helper" verify "$after" "$before"
+    sqlite3 -bail "$after" "UPDATE settings SET value='61' WHERE key='webSessionTimeout'; UPDATE client_traffics SET last_online=0;"
+    expect_failure python3 "$helper" verify "$after" "$before"
+    sqlite3 -bail "$after" "UPDATE client_traffics SET last_online=456; UPDATE users SET username='unexpected';"
+    expect_failure python3 "$helper" verify "$after" "$before"
+}
+
+test_interrupted_database_swap() {
+    source "$QA_DEPLOYMENT"
+    STATE_DIR="$QA_ROOT/swap-state"
+    XUIDB="$QA_ROOT/swap-db/x-ui.db"
+    mkdir -p "${XUIDB%/*}"
+    sqlite3 -bail "$XUIDB" 'CREATE TABLE state (value INTEGER); INSERT INTO state VALUES (1);'
+    deployment_lock
+    systemctl() {
+        case "$1" in
+            show) printf 'not-found\n' ;;
+            is-active|is-enabled) return 1 ;;
+            daemon-reload)
+                if [[ "${kill_after_db_restore:-n}" == y ]]; then kill -KILL "$BASHPID"; fi ;;
+            *) return 2 ;;
+        esac
+    }
+    local checkpoint child state result
+    for checkpoint in preparing replacing; do
+        (
+            deployment_begin
+            deployment_prepare_database
+            sqlite3 -bail "$DEPLOYMENT/candidate/x-ui.db" 'UPDATE state SET value=2;'
+            if [[ "$checkpoint" == replacing ]]; then deployment_install_database; fi
+            kill -KILL "$BASHPID"
+        ) &
+        child=$!
+        result=0
+        wait "$child" || result=$?
+        [[ "$result" == 137 ]]
+        state=$(deployment_active)
+        [[ "$(deployment_read_phase "$state")" == "$checkpoint" ]]
+        if [[ "$checkpoint" == replacing ]]; then
+            [[ "$(sqlite3 -bail "$XUIDB" 'SELECT value FROM state;')" == 2 ]]
+            (kill_after_db_restore=y deployment_resume "$state") &
+            child=$!
+            result=0
+            wait "$child" || result=$?
+            [[ "$result" == 137 && "$(deployment_read_phase "$state")" == db_restored ]]
+            sqlite3 -bail "$XUIDB" 'UPDATE state SET value=3;'
+            deployment_resume "$state"
+            [[ ! -e "$STATE_DIR/active" && "$(sqlite3 -bail "$XUIDB" 'SELECT value FROM state;')" == 3 ]]
+        else
+            deployment_resume "$state"
+            [[ ! -e "$STATE_DIR/active" && "$(sqlite3 -bail "$XUIDB" 'SELECT value FROM state;')" == 1 ]]
         fi
-        install -m 600 /dev/null "$STATE_DIR/credentials.new"
-        {
-            printf 'Panel URL: https://%s/%s/\n' "$domain" "$panel_path"
-            if [[ -n "$config_password" ]]; then
-                printf 'Username: %s\nPassword: %s\n' "$config_username" "$config_password"
-            fi
-            printf '%s\n' "$links"
-        } > "$STATE_DIR/credentials.new"
-        mv -f -- "$STATE_DIR/credentials.new" "$STATE_DIR/credentials"
-    )
+    done
+}
 
-    grep -Fxq 'Username: myuser' "$state_dir/credentials"
-    grep -Fxq 'Password: mysecretpassword' "$state_dir/credentials"
-    [[ "$(stat -c %a "$state_dir/credentials")" == 600 ]]
+test_migration_log_failure() {
+    source "$QA_DEPLOYMENT"
+    DEPLOYMENT="$QA_ROOT/migration-log"
+    mkdir -p "$DEPLOYMENT"
+    panel_candidate() { printf 'MigrationRequirements failed: synthetic error\nMigration done!\n'; }
+    expect_failure deployment_migrate_candidate
+    [[ "$(stat -c %a "$DEPLOYMENT/panel-migrate.log")" == 600 ]]
+    panel_candidate() {
+        printf 'ERROR - MigrationRequirements failed: synthetic error\n' > "$DEPLOYMENT/panel-logs/3xui.log"
+        printf 'Migration done!\n'
+    }
+    expect_failure deployment_migrate_candidate
+    rm "$DEPLOYMENT/panel-logs/3xui.log"
+    panel_candidate() { printf 'Start migrating database...\nMigration done!\n'; }
+    deployment_migrate_candidate
 }
 
 run_behavior_test "Deployment lock rejects concurrent writes and releases cleanly" test_deployment_lock
@@ -510,7 +625,11 @@ run_behavior_test "Legacy resource recognizes iptables-allports, vpn-script drop
 run_behavior_test "SSH listener check accepts ssh.socket systemd listeners" test_ssh_socket_listener_check
 run_behavior_test "Interrupted rollback failure reports incomplete recovery data on startup" test_startup_interrupted_rollback_reporting
 run_behavior_test "xHTTP inbound migration prevents writing empty header keys" test_xhttp_migration_no_empty_headers
-run_behavior_test "Credentials file preserves existing Username and Password on repeat deploy" test_credentials_preservation_on_repeat
+run_behavior_test "Saved panel password is verified against the current hash" test_credentials_preservation_on_repeat
+run_behavior_test "Snapshot retention expires completed backups and preserves active and legacy data" test_snapshot_retention
+run_behavior_test "Candidate rejects changes to unmanaged settings, accounts and historical counters" test_candidate_preservation
+run_behavior_test "SIGKILL before or after SQLite replacement recovers the original data" test_interrupted_database_swap
+run_behavior_test "A reported SQLite migration failure overrides a zero CLI exit status" test_migration_log_failure
 
 # --- Summary ---
 echo ""
