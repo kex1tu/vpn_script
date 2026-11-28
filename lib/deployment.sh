@@ -43,15 +43,21 @@ deployment_phase() {
 
 deployment_read_phase() {
     local state="$1" phase
-    if [[ ! -e "$state/version" && ! -e "$state/phase" && ! -e "$state/database-write" ]]; then
-        printf 'legacy\n'
-        return
+    if [[ ! -e "$state/version" && ! -L "$state/version" && ! -e "$state/phase" && ! -L "$state/phase" ]]; then
+        if [[ -f "$state/database-write" && ! -L "$state/database-write" ]]; then
+            printf 'legacy-written\n'
+            return
+        fi
+        if [[ ! -e "$state/database-write" && ! -L "$state/database-write" ]]; then
+            printf 'legacy\n'
+            return
+        fi
     fi
     [[ -f "$state/version" && ! -L "$state/version" && "$(< "$state/version")" == 1 &&
        -f "$state/phase" && ! -L "$state/phase" ]] || return 1
     phase=$(< "$state/phase") || return 1
     case "$phase" in
-        preparing|replacing|db_restored|services_pending|activating|complete) printf '%s\n' "$phase" ;;
+        preparing|replacing|db_restored|services_pending|activating|complete|rolled_back) printf '%s\n' "$phase" ;;
         *) return 1 ;;
     esac
 }
@@ -265,14 +271,22 @@ deployment_rollback() {
     local state="$1" unit active enabled index path version current failed=0 phase original
     local -a paths packages
     printf 'Restoring deployment %s\n' "${state##*/}" >&2
+    if ! phase=$(deployment_read_phase "$state"); then
+        deployment_error "Unknown SQLite recovery phase; database was preserved"
+        return 1
+    fi
+    case "$phase" in
+        legacy-written)
+            deployment_error "Legacy database journal does not record whether activation started; database and snapshot were preserved"
+            return 1 ;;
+        activating|complete|rolled_back)
+            deployment_error "Invalid phase for SQLite rollback; database was preserved"
+            return 1 ;;
+    esac
     if [[ ! -d "$state/files" || ! -r "$state/services" ]] ||
        ! mapfile -t paths < "$state/paths" ||
        ! version=$(cat -- "$state/nginx-version"); then
         deployment_error "Cannot read the deployment recovery journal"
-        return 1
-    fi
-    if ! phase=$(deployment_read_phase "$state") || [[ "$phase" == activating || "$phase" == complete ]]; then
-        deployment_error "Unknown SQLite recovery phase; database was preserved"
         return 1
     fi
     if [[ "$phase" == replacing ]]; then
@@ -379,7 +393,7 @@ deployment_rollback() {
     if [[ "$phase" == legacy ]]; then
         rm -f -- "$STATE_DIR/active" && sync -f "$STATE_DIR"
     else
-        DEPLOYMENT="$state" deployment_commit
+        DEPLOYMENT="$state" deployment_commit rolled_back
     fi
 }
 
@@ -449,6 +463,7 @@ deployment_resume() {
     case "$phase" in
         activating) deployment_activate "$state" ;;
         complete) DEPLOYMENT="$state" deployment_commit ;;
+        rolled_back) DEPLOYMENT="$state" deployment_commit rolled_back ;;
         *) deployment_rollback "$state" ;;
     esac
 }
@@ -472,8 +487,9 @@ deployment_exit() {
 }
 
 deployment_commit() {
-    if [[ "$(deployment_read_phase "$DEPLOYMENT")" != complete ]]; then
-        deployment_phase "$DEPLOYMENT" complete || return 1
+    local outcome="${1:-complete}"
+    if [[ "$(deployment_read_phase "$DEPLOYMENT")" != "$outcome" ]]; then
+        deployment_phase "$DEPLOYMENT" "$outcome" || return 1
     fi
     sync -f "$DEPLOYMENT" &&
         rm -f -- "$STATE_DIR/active" && sync -f "$STATE_DIR" || return 1
@@ -482,7 +498,7 @@ deployment_commit() {
 }
 
 deployment_prune_completed() {
-    local policy="${1:-retain}" state id active="" finished newest="" newest_time=0 now
+    local policy="${1:-retain}" state id phase active="" finished newest="" now
     local -a completed=()
     if [[ -e "$STATE_DIR/active" || -L "$STATE_DIR/active" ]]; then
         active=$(deployment_active) || return 1
@@ -491,16 +507,17 @@ deployment_prune_completed() {
     for state in "$STATE_DIR"/transaction.*; do
         id=${state##*/}
         [[ "$id" =~ ^transaction\.[a-zA-Z0-9]+$ && "$state" != "$active" &&
-           -d "$state" && ! -L "$state" && -O "$state" &&
-           "$(deployment_read_phase "$state")" == complete ]] || continue
+           -d "$state" && ! -L "$state" && -O "$state" ]] || continue
+        phase=$(deployment_read_phase "$state") || continue
+        [[ "$phase" == complete || "$phase" == rolled_back ]] || continue
         completed+=("$state")
-        [[ "$policy" == retain && -s "$state/x-ui.db" && -f "$state/x-ui.db" && ! -L "$state/x-ui.db" &&
+        [[ "$phase" == complete && "$policy" == retain &&
+           -s "$state/x-ui.db" && -f "$state/x-ui.db" && ! -L "$state/x-ui.db" &&
            -f "$state/database-origin" && ! -L "$state/database-origin" &&
            "$(< "$state/database-origin")" == existing ]] || continue
         finished=$(stat -c %Y -- "$state/phase") || return 1
-        if (( now - finished < 604800 && finished >= newest_time )); then
+        if (( now - finished < 604800 )) && [[ -z "$newest" || "$state/phase" -nt "$newest/phase" ]]; then
             newest="$state"
-            newest_time=$finished
         fi
     done
     for state in "${completed[@]}"; do

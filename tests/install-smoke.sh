@@ -175,6 +175,21 @@ if [[ -n "${QA_LEGACY_DB:-}" ]]; then
         sqlite3 -batch -bail -readonly "$QA_LEGACY_DB" '.backup /etc/x-ui/x-ui.db'
     fi
 fi
+if [[ "${QA_LEGACY_DB:-}" == "$repo"/tests/fixtures/legacy*-2.9.4.sql ]]; then
+    sqlite3 -batch -bail /etc/x-ui/x-ui.db <<'SQL'
+UPDATE inbounds SET all_time=1234 WHERE id=1;
+UPDATE client_traffics SET all_time=5678 WHERE id=1;
+INSERT INTO settings (key, value) VALUES ('webSessionTimeout', '61');
+SQL
+    legacy_traffic=$'client_traffics|1|5678\ninbounds|1|1234'
+fi
+
+check_legacy_traffic() {
+    if [[ -z "${legacy_traffic:-}" ]]; then return 0; fi
+    [[ $(sqlite3 -bail /etc/x-ui/x-ui.db 'SELECT * FROM vpn_script_legacy_traffic ORDER BY source_table, source_id;') == "$legacy_traffic" ]]
+    [[ $(sqlite3 -bail /etc/x-ui/x-ui.db "SELECT value FROM settings WHERE key='webSessionTimeout';") == 61 ]]
+}
+
 printf '127.0.0.1 test.example.com\n' >> /etc/hosts
 cp /etc/letsencrypt/live/test.example.com/fullchain.pem /usr/local/share/ca-certificates/vpn-test.crt
 cp /etc/vpn-qa-doh/cert.pem /usr/local/share/ca-certificates/vpn-doh-test.crt
@@ -249,6 +264,7 @@ if [[ -n "${QA_LEGACY_DB:-}" && "${QA_LEGACY_DEFAULT:-n}" != y ]]; then
 else
     python3 "$repo/tests/login-smoke.py" /var/lib/vpn-script/credentials
 fi
+check_legacy_traffic
 if [[ "${QA_LEGACY_DEFAULT:-n}" == y ]]; then
     [[ $(sqlite3 /etc/x-ui/x-ui.db 'SELECT count(*) FROM client_traffics WHERE up>=42 AND down>=77') == 2 ]]
     printf 'PASS Upgrade from 2.9.4 replaces admin/admin and preserves clients and counters\n'
@@ -269,6 +285,7 @@ fi
 printf 'user = "xhttp:%s"\n' "$download_credentials" |
     "${public_curl[@]}" --config - -f "$download_url" | cmp -s /root/qa-xhttp.json -
 [[ "$first" == "$(sqlite3 /etc/x-ui/x-ui.db 'SELECT id,email,uuid,auth FROM clients ORDER BY id')" ]]
+check_legacy_traffic
 [[ $(sqlite3 /etc/x-ui/x-ui.db 'SELECT count(*) FROM settings WHERE key="webListen"') == 1 ]]
 if [[ -z "${QA_LEGACY_DB:-}" ]]; then
     grep -Eq '^Username: [A-Za-z0-9_-]+' /var/lib/vpn-script/credentials
@@ -487,9 +504,18 @@ bash "$repo/audit.sh" > "$fixture/restored-audit.log" 2>&1 || {
 }
 if [[ "${QA_CLIENT_TESTS:-n}" == y ]]; then python3 "$repo/tests/client-smoke.py" /var/lib/vpn-script/credentials; fi
 printf 'PASS Restored services pass the audit and remain reachable\n'
+# Recreate the activation journal just before completion so an explicit
+# uninstall must first finish the readiness checks against the existing DB.
+retained=(/var/lib/vpn-script/transaction.*/x-ui.db)
+[[ ${#retained[@]} == 1 && -f "${retained[0]}" ]]
+completed=${retained[0]%/x-ui.db}
+[[ $(cat "$completed/phase") == complete ]]
+printf 'activating\n' > "$completed/phase"
+printf '/etc/letsencrypt/live/test.example.com\n' > "$completed/cert-directory"
+printf '%s\n' "${completed##*/}" > /var/lib/vpn-script/active
 bash "$repo/script.sh" -uninstall y > "$fixture/uninstall.log" 2>&1 || {
     cat "$fixture/uninstall.log"; exit 1;
 }
 [[ -f /etc/x-ui/x-ui.db && -f /etc/nginx/conf.d/operator.conf && -f /etc/letsencrypt/live/test.example.com/fullchain.pem ]]
-[[ ! -f /var/lib/vpn-script/owned && ! -f /var/lib/vpn-script/config.json ]]
-printf 'PASS Uninstall preserves database, certificates and operator configuration\n'
+[[ ! -e /var/lib/vpn-script/active && ! -f /var/lib/vpn-script/owned && ! -f /var/lib/vpn-script/config.json ]]
+printf 'PASS Uninstall continues after interrupted activation and preserves database, certificates and operator configuration\n'

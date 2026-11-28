@@ -114,7 +114,7 @@ if [[ "$DRY_RUN" != y ]]; then
         fi
         if [[ "$pending_phase" == activating || "$pending_phase" == complete ]]; then
             msg_ok "Interrupted deployment completed"
-            exit 0
+            if [[ "$UNINSTALL" != y ]]; then exit 0; fi
         fi
     fi
     ssh_migration_rollback_expired
@@ -127,7 +127,6 @@ if [[ "$UNINSTALL" == y ]]; then
     deployment_uninstall
     exit
 fi
-python3 "$LIB_DIR/panel_db.py" target
 Pak=apt-get
 
 arch() {
@@ -267,6 +266,7 @@ validate_domain() {
 for required in python3 ip ss flock; do
     command -v "$required" >/dev/null || { deployment_error "Missing preflight command: $required"; exit 1; }
 done
+python3 "$LIB_DIR/panel_db.py" target
 if [[ -f "$XUIDB" ]]; then
     command -v sqlite3 >/dev/null || { deployment_error "sqlite3 is required for an existing database"; exit 1; }
 fi
@@ -1086,6 +1086,10 @@ UPDATE_XUIDB(){
     local vlessenc_output vless_decryption vless_encryption
     status=$(panel_candidate_status)
     if [[ ! -f "$DEPLOYMENT/x-ui.db" ]] || grep -Fxq 'hasDefaultCredential: true' <<< "$status"; then
+        if [[ -f "$DEPLOYMENT/x-ui.db" ]]; then
+            updated_default_user=$(sqlite3 -batch -bail -readonly "$XUIDB" 'SELECT id FROM users ORDER BY id LIMIT 1;')
+            [[ "$updated_default_user" =~ ^[0-9]+$ ]] || return 1
+        fi
         panel_candidate setting -username "$config_username" -password "$config_password" >"$DEPLOYMENT/panel-settings" 2>&1
         [[ "$(sqlite3 -batch -bail -readonly "$XUIDB" 'SELECT username FROM users ORDER BY id LIMIT 1;')" == "$config_username" ]] ||
             { deployment_error "Panel credential update did not take effect"; return 1; }
@@ -1375,14 +1379,19 @@ case "$schema" in
     # The settings command initializes the pristine schema without importing clients.
     fresh) panel_candidate_status >/dev/null ;;
 esac
+updated_default_user=""
 UPDATE_XUIDB
 python3 "$LIB_DIR/reality.py" apply "$XUIDB" "$domain" "$REALITY_TARGET" \
     "$DEPLOYMENT/reality-ports.json" "$(xray_bin)" "$xhttp_port" > "$DEPLOYMENT/inbounds.json"
 python3 "$LIB_DIR/xray_config.py" routing "$XUIDB" "$xhttp_port" "$BLOCK_RU" "$DNS_PROVIDER" "$ADOPT_LEGACY"
 python3 "$LIB_DIR/xray_config.py" validate "$XUIDB" "$xhttp_port" "$(xray_bin)" "$DEPLOYMENT/xray-check.json"
-reference=()
-if [[ -f "$DEPLOYMENT/x-ui.db" ]]; then reference+=("$DEPLOYMENT/x-ui.db"); fi
-python3 "$LIB_DIR/panel_db.py" verify "$XUIDB" "${reference[@]}"
+verification=()
+if [[ -f "$DEPLOYMENT/x-ui.db" ]]; then
+    python3 "$LIB_DIR/panel_db.py" archive-traffic "$XUIDB" "$DEPLOYMENT/x-ui.db"
+    verification+=("$DEPLOYMENT/x-ui.db")
+fi
+if [[ -n "$updated_default_user" ]]; then verification+=(--updated-default-user "$updated_default_user"); fi
+python3 "$LIB_DIR/panel_db.py" verify "$XUIDB" "${verification[@]}"
 if ! deployment_valid_database "$XUIDB"; then
     deployment_error "Candidate SQLite integrity check failed"
     exit 1

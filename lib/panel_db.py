@@ -1,6 +1,7 @@
 """Validate the installer database target and check data preserved by a deployment."""
 
 import argparse
+from collections import Counter
 from contextlib import closing
 import json
 import os
@@ -12,12 +13,19 @@ import stat
 import subprocess
 import sys
 
+from reality import REGISTRY_KEY
 from xray_config import open_db
 
 
 DB_ENV = {"XUI_DB_FOLDER", "XUI_DB_TYPE", "XUI_DB_DSN"}
 PANEL = "/usr/local/x-ui/x-ui"
 ENV_FILES = ("/etc/default/x-ui", "/etc/conf.d/x-ui", "/etc/sysconfig/x-ui")
+# The installer and its routing helpers explicitly own these settings.
+MANAGED_SETTINGS = {
+    "subClashEnable", "subEnableRouting", "subEnable", "webListen", "webPort",
+    "webBasePath", "webDomain", "webCertFile", "webKeyFile", "xrayTemplateConfig", REGISTRY_KEY,
+}
+LEGACY_TRAFFIC_TABLE = "vpn_script_legacy_traffic"
 SERVICE_PROPERTIES = (
     "LoadState", "ExecStart", "Environment", "EnvironmentFiles", "PassEnvironment",
     "UnsetEnvironment", "RootDirectory", "RootImage", "BindPaths", "BindReadOnlyPaths",
@@ -146,6 +154,10 @@ def tables(db):
     return {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
 
 
+def columns(db, table):
+    return {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+
+
 def schema(db):
     names = tables(db)
     normalized = names & {"clients", "client_inbounds"}
@@ -166,43 +178,93 @@ def check_links(db):
         raise DatabaseError(f"Orphaned client links: {broken}")
 
 
-def compare_rows(before, after, table, keys, fields, added=()):
-    columns = {row[1] for row in before.execute(f"PRAGMA table_info({table})")}
+def compare_rows(before, after, table, keys, fields, added=(), mutable=()):
+    existing = columns(before, table)
+
     def rows(db):
-        names = [*keys, *(name for name in fields if name in columns)]
+        names = [*keys, *(name for name in fields if name in existing)]
         return {row[:len(keys)]: row[len(keys):] for row in db.execute(
             f"SELECT {','.join(names)} FROM {table}"
         )}
     original, updated = rows(before), rows(after)
-    changed = sum(updated.get(key) != value for key, value in original.items())
+    changed = sum(key not in updated or (key not in mutable and updated[key] != value)
+                  for key, value in original.items())
     unexpected = updated.keys() - original.keys() - set(added)
     if changed or unexpected:
         raise DatabaseError(f"{table} preservation failed (changed or missing: {changed}, added: {len(unexpected)})")
 
 
-def verify_candidate(after, before=None):
+def unmanaged_settings(db):
+    return Counter((key, value) for key, value in db.execute("SELECT key, value FROM settings")
+                   if key not in MANAGED_SETTINGS)
+
+
+def retired_counters(before, after):
+    for table in ("inbounds", "client_traffics"):
+        if "all_time" in columns(before, table) and "all_time" not in columns(after, table):
+            for row_id, value in before.execute(f"SELECT id, all_time FROM {table} WHERE all_time <> 0"):
+                yield table, row_id, value
+
+
+def traffic_archive(db):
+    if LEGACY_TRAFFIC_TABLE not in tables(db):
+        return set()
+    return set(db.execute(f"SELECT source_table, source_id, all_time FROM {LEGACY_TRAFFIC_TABLE}"))
+
+
+def archive_retired_counters(before, after):
+    retired = list(retired_counters(before, after))
+    if not retired:
+        return
+    # The pinned panel no longer models all_time. Keep the removed values
+    # separate from its live usage and quota counters.
+    with after:
+        after.execute("BEGIN IMMEDIATE")
+        after.execute(f"""CREATE TABLE IF NOT EXISTS {LEGACY_TRAFFIC_TABLE} (
+            source_table TEXT NOT NULL, source_id INTEGER NOT NULL, all_time INTEGER NOT NULL,
+            PRIMARY KEY (source_table, source_id)
+        )""")
+        after.executemany(f"INSERT INTO {LEGACY_TRAFFIC_TABLE} VALUES (?, ?, ?)", retired)
+
+
+def verify_candidate(after, before=None, updated_default_user=None):
     if schema(after) != "normalized":
         raise DatabaseError("Candidate lacks normalized client tables")
     check_links(after)
     if before is None:
         return
     kind = schema(before)
+    if unmanaged_settings(before) != unmanaged_settings(after):
+        raise DatabaseError("Unmanaged panel settings changed")
+    if traffic_archive(after) != traffic_archive(before).union(retired_counters(before, after)):
+        raise DatabaseError("Historical traffic archive changed or is incomplete")
+    mutable_users = () if updated_default_user is None else ((updated_default_user,),)
+    compare_rows(before, after, "users", ("id",), ("username", "password", "login_epoch"),
+                 added=mutable_users, mutable=mutable_users)
     old_inbounds = {row[0] for row in before.execute("SELECT id FROM inbounds")}
     new_inbounds = {
         row[0] for row in after.execute("SELECT id FROM inbounds WHERE tag LIKE 'vpn-script:%'")
     } - old_inbounds
     if not old_inbounds:
         new_inbounds.update(row[0] for row in after.execute("SELECT id FROM inbounds"))
-    compare_rows(before, after, "inbounds", ("id",),
-                 ("user_id", "enable", "up", "down", "total", "expiry_time", "port", "protocol"),
+    inbound_fields = ("user_id", "enable", "up", "down", "total", "expiry_time", "port", "protocol",
+                      "traffic_reset", "traffic_reset_day", "last_traffic_reset_time")
+    if "all_time" in columns(after, "inbounds"):
+        inbound_fields += ("all_time",)
+    compare_rows(before, after, "inbounds", ("id",), inbound_fields,
                  ((key,) for key in new_inbounds))
     new_links = list(after.execute(
         "SELECT ci.client_id, ci.inbound_id, c.email FROM client_inbounds ci "
         "JOIN clients c ON c.id=ci.client_id"
     ))
-    compare_rows(before, after, "client_traffics", ("email",),
-                 ("inbound_id", "enable", "up", "down", "total", "expiry_time", "reset"),
+    traffic_fields = ("inbound_id", "enable", "up", "down", "total", "expiry_time", "reset", "reset_day",
+                      "reset_weekday", "reset_max", "reset_count", "last_online", "last_sub_fetch")
+    if "all_time" in columns(after, "client_traffics"):
+        traffic_fields += ("all_time",)
+    compare_rows(before, after, "client_traffics", ("email",), traffic_fields,
                  ((email,) for _, inbound, email in new_links if inbound in new_inbounds))
+    if "outbound_traffics" in tables(before):
+        compare_rows(before, after, "outbound_traffics", ("tag",), ("up", "down", "total"))
     if kind == "normalized":
         check_links(before)
         compare_rows(before, after, "clients", ("id",), (
@@ -261,13 +323,18 @@ def saved_credentials(db, source):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("target", "schema", "verify", "credentials"))
+    parser.add_argument("action", choices=("target", "schema", "verify", "credentials", "archive-traffic"))
     parser.add_argument("database", nargs="?")
     parser.add_argument("reference", nargs="?")
+    parser.add_argument("--updated-default-user", type=int)
     args = parser.parse_args()
     try:
         if args.action == "target":
             check_target()
+        elif args.action == "archive-traffic":
+            with (closing(open_db(args.reference, "ro")) as before,
+                  closing(open_db(args.database, "rw")) as after):
+                archive_retired_counters(before, after)
         else:
             with closing(open_db(args.database, "ro")) as db:
                 if args.action == "schema":
@@ -276,7 +343,7 @@ def main():
                     saved_credentials(db, args.reference)
                 elif args.reference:
                     with closing(open_db(args.reference, "ro")) as before:
-                        verify_candidate(db, before)
+                        verify_candidate(db, before, args.updated_default_user)
                 else:
                     verify_candidate(db)
     except DatabaseError as error:

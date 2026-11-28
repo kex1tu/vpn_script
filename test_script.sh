@@ -109,6 +109,13 @@ PY
     deployment_prepare_database
     [[ "$(stat -c %a "$DEPLOYMENT/x-ui.db")" == 600 ]]
     [[ "$(sqlite3 "$DEPLOYMENT/x-ui.db" 'SELECT name FROM clients')" == existing-client ]]
+    local successful="$STATE_DIR/transaction.success"
+    mkdir "$successful"
+    install -m 600 "$DEPLOYMENT/x-ui.db" "$successful/x-ui.db"
+    printf '1\n' > "$successful/version"
+    printf 'existing\n' > "$successful/database-origin"
+    printf 'complete\n' > "$successful/phase"
+    touch -d '1 day ago' "$successful/phase"
     touch "$fixture/release"
     wait "$writer_pid"
     trap - EXIT
@@ -120,6 +127,7 @@ PY
     printf 'new file\n' > "$fixture/new.conf"
     deployment_rollback "$DEPLOYMENT"
     [[ ! -e "$STATE_DIR/active" && ! -e "$fixture/new.conf" ]]
+    [[ -f "$successful/x-ui.db" ]]
     [[ "$(cat "$fixture/nginx.conf")" == 'existing nginx' ]]
     [[ "$(readlink "$fixture/linked.conf")" == nginx.conf ]]
     [[ "$(cat "$fixture/foreign.conf")" == 'foreign nginx' ]]
@@ -417,6 +425,7 @@ test_startup_interrupted_rollback_reporting() {
     touch "$fixture/state/transaction.qa12345/paths"
     touch "$fixture/state/transaction.qa12345/services"
     output=$(STATE_DIR="$fixture/state" bash "$QA_INSTALLER" -install n -mask_upstream http://127.0.0.1:8000 -subdomain vpn.qa.test 2>&1 || true)
+    grep -Fq 'Legacy database journal does not record whether activation started' <<< "$output"
     grep -Fq "Recovery incomplete. Recovery data: $fixture/state/transaction.qa12345" <<< "$output"
 }
 
@@ -489,8 +498,9 @@ test_credentials_preservation_on_repeat() {
 test_snapshot_retention() {
     source "$QA_DEPLOYMENT"
     STATE_DIR="$QA_ROOT/retention"
-    mkdir -p "$STATE_DIR"/transaction.{old,new,legacy,active}
-    for state in "$STATE_DIR"/transaction.{old,new,active}; do
+    local state
+    mkdir -p "$STATE_DIR"/transaction.{old,new,legacy,active,rollback}
+    for state in "$STATE_DIR"/transaction.{old,new,active,rollback}; do
         printf '1\n' > "$state/version"
         printf 'complete\n' > "$state/phase"
         printf 'existing\n' > "$state/database-origin"
@@ -498,15 +508,45 @@ test_snapshot_retention() {
         touch "$state/credentials.tmp"
     done
     touch -d '8 days ago' "$STATE_DIR/transaction.old/phase"
+    touch -d '1 hour ago' "$STATE_DIR/transaction.new/phase"
+    printf 'rolled_back\n' > "$STATE_DIR/transaction.rollback/phase"
     printf 'transaction.active\n' > "$STATE_DIR/active"
     ln -s "$STATE_DIR/transaction.new" "$STATE_DIR/transaction.link"
     deployment_prune_completed
     [[ ! -e "$STATE_DIR/transaction.old" && -s "$STATE_DIR/transaction.new/x-ui.db" ]]
+    [[ ! -e "$STATE_DIR/transaction.rollback" ]]
     [[ ! -e "$STATE_DIR/transaction.new/credentials.tmp" && -d "$STATE_DIR/transaction.legacy" ]]
     [[ -e "$STATE_DIR/transaction.active/credentials.tmp" && -L "$STATE_DIR/transaction.link" ]]
     touch -d '8 days ago' "$STATE_DIR/transaction.new/phase"
     deployment_prune_completed
     [[ ! -e "$STATE_DIR/transaction.new" && -d "$STATE_DIR/transaction.active" ]]
+}
+
+test_candidate_preservation() {
+    local fixture="$QA_ROOT/candidate" helper before after
+    helper="$(dirname "$QA_INSTALLER")/lib/panel_db.py"
+    mkdir -p "$fixture"
+    before="$fixture/before.db"
+    after="$fixture/after.db"
+    XUI_DB_FOLDER="$fixture" /usr/local/x-ui/x-ui setting -show >/dev/null
+    sqlite3 -bail -readonly "$fixture/x-ui.db" ".backup '$before'"
+    sqlite3 -bail "$before" <<'SQL'
+INSERT INTO users (username, password) VALUES ('qa-custom', 'fixture-hash');
+INSERT INTO settings (key, value) VALUES ('webPort', '24681'), ('webSessionTimeout', '61');
+INSERT INTO client_traffics (inbound_id, email, last_online) VALUES (0, 'qa-counters', 456);
+SQL
+    sqlite3 -bail -readonly "$before" ".backup '$after'"
+    sqlite3 -bail "$after" <<'SQL'
+UPDATE settings SET value='24682' WHERE key='webPort';
+INSERT INTO settings (key, value) VALUES ('vpnScriptInbounds', '{}');
+SQL
+    python3 "$helper" verify "$after" "$before"
+    sqlite3 -bail "$after" "UPDATE settings SET value='62' WHERE key='webSessionTimeout';"
+    expect_failure python3 "$helper" verify "$after" "$before"
+    sqlite3 -bail "$after" "UPDATE settings SET value='61' WHERE key='webSessionTimeout'; UPDATE client_traffics SET last_online=0;"
+    expect_failure python3 "$helper" verify "$after" "$before"
+    sqlite3 -bail "$after" "UPDATE client_traffics SET last_online=456; UPDATE users SET username='unexpected';"
+    expect_failure python3 "$helper" verify "$after" "$before"
 }
 
 test_interrupted_database_swap() {
@@ -587,6 +627,7 @@ run_behavior_test "Interrupted rollback failure reports incomplete recovery data
 run_behavior_test "xHTTP inbound migration prevents writing empty header keys" test_xhttp_migration_no_empty_headers
 run_behavior_test "Saved panel password is verified against the current hash" test_credentials_preservation_on_repeat
 run_behavior_test "Snapshot retention expires completed backups and preserves active and legacy data" test_snapshot_retention
+run_behavior_test "Candidate rejects changes to unmanaged settings, accounts and historical counters" test_candidate_preservation
 run_behavior_test "SIGKILL before or after SQLite replacement recovers the original data" test_interrupted_database_swap
 run_behavior_test "A reported SQLite migration failure overrides a zero CLI exit status" test_migration_log_failure
 
