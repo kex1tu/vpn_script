@@ -2,6 +2,9 @@
 
 STATE_DIR=${STATE_DIR:-/var/lib/vpn-script}
 DEPLOYMENT=""
+PANEL_GUARD=/etc/systemd/system/x-ui.service.d/vpn-script-db.conf
+BACKUP_SERVICE=/etc/systemd/system/vpn-script-db-prune.service
+BACKUP_TIMER=/etc/systemd/system/vpn-script-db-prune.timer
 
 deployment_error() {
     printf 'vpn-script: %s\n' "$*" >&2
@@ -13,8 +16,13 @@ deployment_lock() {
         deployment_error "State directory is a symbolic link"
         return 1
     fi
-    install -d -m 700 "$STATE_DIR"
-    exec 9>"$STATE_DIR/lock"
+    install -d -m 700 "$STATE_DIR" || return 1
+    if [[ ! -O "$STATE_DIR" || -L "$STATE_DIR/lock" ||
+          ( -e "$STATE_DIR/lock" && ( ! -f "$STATE_DIR/lock" || ! -O "$STATE_DIR/lock" ) ) ]]; then
+        deployment_error "Invalid deployment lock file"
+        return 1
+    fi
+    exec 9>>"$STATE_DIR/lock"
     flock -n 9 || deployment_error "Another VPN operation is active"
 }
 
@@ -25,6 +33,27 @@ deployment_active() {
     [[ "$id" =~ ^transaction\.[a-zA-Z0-9]+$ ]] || return 2
     [[ -d "$STATE_DIR/$id" && ! -L "$STATE_DIR/$id" ]] || return 2
     printf '%s/%s\n' "$STATE_DIR" "$id"
+}
+
+deployment_phase() {
+    local state="$1" phase="$2"
+    printf '%s\n' "$phase" > "$state/phase.new" &&
+        mv -fT -- "$state/phase.new" "$state/phase" && sync -f "$state"
+}
+
+deployment_read_phase() {
+    local state="$1" phase
+    if [[ ! -e "$state/version" && ! -e "$state/phase" && ! -e "$state/database-write" ]]; then
+        printf 'legacy\n'
+        return
+    fi
+    [[ -f "$state/version" && ! -L "$state/version" && "$(< "$state/version")" == 1 &&
+       -f "$state/phase" && ! -L "$state/phase" ]] || return 1
+    phase=$(< "$state/phase") || return 1
+    case "$phase" in
+        preparing|replacing|db_restored|services_pending|activating|complete) printf '%s\n' "$phase" ;;
+        *) return 1 ;;
+    esac
 }
 
 deployment_record() {
@@ -72,7 +101,7 @@ PY
     for path in "$@"; do
         deployment_record "$path"
     done
-    for unit in nginx.service x-ui.service fail2ban.service; do
+    for unit in nginx.service x-ui.service fail2ban.service "${BACKUP_TIMER##*/}"; do
         status=$(systemctl show --property=LoadState --value "$unit")
         if [[ "$status" == loaded ]]; then
             printf '%s %s %s\n' "$unit" "$(systemctl is-active "$unit" || :)" \
@@ -81,17 +110,38 @@ PY
             printf '%s missing missing\n' "$unit" >> "$DEPLOYMENT/services"
         fi
     done
-    if [[ -f "$XUIDB" ]]; then
-        install -m 600 /dev/null "$DEPLOYMENT/x-ui.db"
-        sqlite3 -batch -bail -readonly "$XUIDB" ".timeout 5000" ".backup '$DEPLOYMENT/x-ui.db'"
-        [[ -s "$DEPLOYMENT/x-ui.db" && "$(sqlite3 -batch -bail -readonly "$DEPLOYMENT/x-ui.db" 'PRAGMA integrity_check;')" == ok ]] ||
-            { deployment_error "Database snapshot failed its integrity check"; return 1; }
-        stat -c '%a %u %g' -- "$(dirname "$XUIDB")" > "$DEPLOYMENT/db-directory"
-    fi
-    sync -f "$DEPLOYMENT"
+    printf '1\n' > "$DEPLOYMENT/version"
+    deployment_phase "$DEPLOYMENT" preparing
     printf '%s\n' "${DEPLOYMENT##*/}" > "$STATE_DIR/active.new"
     mv -f -- "$STATE_DIR/active.new" "$STATE_DIR/active"
     sync -f "$STATE_DIR"
+}
+
+deployment_stop_panel() {
+    local load status main control job
+    load=$(systemctl show --property=LoadState --value x-ui.service) || return 1
+    [[ "$load" != not-found ]] || return 0
+    [[ "$load" == loaded ]] && systemctl stop x-ui.service || return 1
+    status=$(systemctl show --property=ActiveState --value x-ui.service) || return 1
+    main=$(systemctl show --property=MainPID --value x-ui.service) || return 1
+    control=$(systemctl show --property=ControlPID --value x-ui.service) || return 1
+    job=$(systemctl show --property=Job --value x-ui.service) || return 1
+    [[ "$status" == inactive && "$main" == 0 && "$control" == 0 && ( -z "$job" || "$job" == 0 ) ]]
+}
+
+deployment_block_panel() {
+    [[ "$STATE_DIR" =~ ^/[A-Za-z0-9_./-]+$ ]] || return 1
+    install -m 600 /dev/null "$STATE_DIR/panel-start-blocked" &&
+        sync -f "$STATE_DIR" &&
+        install -d -m 755 "$(dirname "$PANEL_GUARD")" &&
+        printf '[Unit]\nRequiresMountsFor=%s\nConditionPathExists=!%s/panel-start-blocked\n' \
+            "$STATE_DIR" "$STATE_DIR" > "$PANEL_GUARD" &&
+        sync -f "$PANEL_GUARD" && systemctl daemon-reload &&
+        deployment_stop_panel
+}
+
+deployment_release_panel() {
+    rm -f -- "$STATE_DIR/panel-start-blocked" && sync -f "$STATE_DIR"
 }
 
 deployment_restore_path() {
@@ -106,42 +156,113 @@ deployment_restore_path() {
     fi
 }
 
+deployment_valid_database() {
+    local file="$1" result
+    [[ -f "$file" && ! -L "$file" && -s "$file" ]] || return 1
+    result=$(sqlite3 -batch -bail -readonly "$file" 'PRAGMA integrity_check;') &&
+        [[ "$result" == ok ]]
+}
+
+deployment_backup_database() (
+    local source="$1" target="$2"
+    # Fix the CLI dot-command filename independently of the operation directory.
+    cd -- "$(dirname "$target")" || exit 1
+    install -m 600 /dev/null "$target" &&
+        sqlite3 -batch -bail -readonly "$source" '.timeout 5000' ".backup ${target##*/}" &&
+        deployment_valid_database "$target"
+)
+
+deployment_replace_database() (
+    local source="$1" parent temporary
+    parent=$(dirname "$XUIDB") || exit 1
+    temporary="$parent/.vpn-script-${DEPLOYMENT##*/}.sqlite"
+    if [[ -e "$temporary" || -L "$temporary" ]]; then
+        [[ -f "$temporary" && ! -L "$temporary" && -O "$temporary" ]] || exit 1
+        rm -f -- "$temporary" || exit 1
+    fi
+    trap 'rm -f -- "$temporary" "$temporary-wal" "$temporary-shm" "$temporary-journal"' EXIT
+    deployment_backup_database "$source" "$temporary" &&
+        sync -f "$temporary" &&
+        rm -f -- "$XUIDB-wal" "$XUIDB-shm" "$XUIDB-journal" &&
+        mv -fT -- "$temporary" "$XUIDB" && sync -f "$parent"
+)
+
 deployment_restore_db() {
-    local state="$1" mode owner group temp
-    if [[ ! -f "$state/x-ui.db" ]]; then
-        rm -f -- "$XUIDB-wal" "$XUIDB-shm" "$XUIDB-journal" "$XUIDB"
+    local state="$1" original="$2" mode owner group
+    if [[ "$original" == absent ]]; then
+        local temporary="${XUIDB%/*}/.vpn-script-${state##*/}.sqlite"
+        rm -f -- "$XUIDB-wal" "$XUIDB-shm" "$XUIDB-journal" "$XUIDB" \
+            "$temporary" "$temporary-wal" "$temporary-shm" "$temporary-journal" || return 1
+        if [[ -f "$state/db-empty-directory" ]]; then
+            read -r mode owner group < "$state/db-empty-directory" &&
+                chmod "$mode" -- "${XUIDB%/*}" && chown "$owner:$group" -- "${XUIDB%/*}" || return 1
+        fi
+        [[ ! -d "${XUIDB%/*}" ]] || sync -f "${XUIDB%/*}"
         return
     fi
     read -r mode owner group < "$state/db-directory" || return 1
-    mkdir -p -- "$(dirname "$XUIDB")" || return 1
-    temp=$(mktemp "${XUIDB}.restore.XXXXXXXX") || return 1
-    if ! cp -- "$state/x-ui.db" "$temp" ||
-       ! rm -f -- "$XUIDB-wal" "$XUIDB-shm" "$XUIDB-journal" ||
-       ! mv -fT -- "$temp" "$XUIDB"; then
-        rm -f -- "$temp"
-        return 1
-    fi
+    DEPLOYMENT="$state" deployment_replace_database "$state/x-ui.db" || return 1
     chmod "$mode" -- "$(dirname "$XUIDB")" && chown "$owner:$group" -- "$(dirname "$XUIDB")" || return 1
-    [[ "$(sqlite3 -batch -bail -readonly "$XUIDB" 'PRAGMA integrity_check;')" == ok ]]
+    deployment_valid_database "$XUIDB" && sync -f "$(dirname "$XUIDB")"
 }
 
 deployment_prepare_database() {
-    # The panel is stopped now. Refresh the snapshot to retain writes made while
-    # packages and certificates were being prepared, then journal the first write.
+    local original=absent
+    install -d -m 700 "$DEPLOYMENT/candidate" || return 1
     if [[ -f "$XUIDB" ]]; then
-        install -m 600 /dev/null "$DEPLOYMENT/database.new"
-        sqlite3 -batch -bail -readonly "$XUIDB" ".timeout 5000" ".backup '$DEPLOYMENT/database.new'" || return 1
-        [[ "$(sqlite3 -batch -bail -readonly "$DEPLOYMENT/database.new" 'PRAGMA integrity_check;')" == ok ]] || return 1
-        mv -f -- "$DEPLOYMENT/database.new" "$DEPLOYMENT/x-ui.db" || return 1
-        if [[ ! -f "$DEPLOYMENT/db-directory" ]]; then
-            stat -c '%a %u %g' -- "$(dirname "$XUIDB")" > "$DEPLOYMENT/db-directory" || return 1
-        fi
+        original=existing
+        deployment_backup_database "$XUIDB" "$DEPLOYMENT/x-ui.db" &&
+            stat -c '%a %u %g' -- "$(dirname "$XUIDB")" > "$DEPLOYMENT/db-directory" &&
+            install -m 600 "$DEPLOYMENT/x-ui.db" "$DEPLOYMENT/candidate/x-ui.db" || return 1
+    elif [[ -d "${XUIDB%/*}" ]]; then
+        stat -c '%a %u %g' -- "${XUIDB%/*}" > "$DEPLOYMENT/db-empty-directory" || return 1
     fi
-    touch "$DEPLOYMENT/database-write" && sync -f "$DEPLOYMENT"
+    printf '%s\n' "$original" > "$DEPLOYMENT/database-origin" && sync -f "$DEPLOYMENT"
+}
+
+deployment_install_database() {
+    # Publish the intent before removing any SQLite sidecar or replacing the file.
+    deployment_phase "$DEPLOYMENT" replacing &&
+        install -d -m 700 "$(dirname "$XUIDB")" &&
+        deployment_replace_database "$DEPLOYMENT/candidate/x-ui.db" &&
+        deployment_valid_database "$XUIDB"
+}
+
+panel_candidate() (
+    umask 077
+    XUI_DB_FOLDER="$DEPLOYMENT/candidate" XUI_DB_TYPE=sqlite XUI_DB_DSN= \
+        XUI_LOG_FOLDER="$DEPLOYMENT/panel-logs" \
+        /usr/local/x-ui/x-ui "$@"
+)
+
+deployment_migrate_candidate() {
+    local log="$DEPLOYMENT/panel-migrate.log"
+    local -a diagnostics=("$log")
+    install -d -m 700 "$DEPLOYMENT/panel-logs" || return 1
+    install -m 600 /dev/null "$log" && panel_candidate migrate > "$log" 2>&1 ||
+        { deployment_error "3X-UI migration failed"; return 1; }
+    if ! grep -Fqi 'migration done!' "$log"; then
+        deployment_error "3X-UI did not report SQLite migration completion"
+        return 1
+    fi
+    if [[ -f "$DEPLOYMENT/panel-logs/3xui.log" ]]; then
+        diagnostics+=("$DEPLOYMENT/panel-logs/3xui.log")
+    fi
+    # Container CLI runs can lack a syslog socket. The logger falls back to
+    # stdout before migration starts, so that exact message is diagnostic only.
+    if awk '
+        $0 == "syslog backend disabled: Unix syslog delivery error" { next }
+        tolower($0) ~ /error|failed|warn(ing)?|panic/ { found=1 }
+        END { exit !found }
+    ' "${diagnostics[@]}"; then
+        deployment_error "3X-UI reported an error during SQLite migration"
+    elif [[ $? != 1 ]]; then
+        deployment_error "Cannot read the 3X-UI migration diagnostics"
+    fi
 }
 
 deployment_rollback() {
-    local state="$1" unit active enabled index path version current failed=0
+    local state="$1" unit active enabled index path version current failed=0 phase original
     local -a paths packages
     printf 'Restoring deployment %s\n' "${state##*/}" >&2
     if [[ ! -d "$state/files" || ! -r "$state/services" ]] ||
@@ -150,38 +271,70 @@ deployment_rollback() {
         deployment_error "Cannot read the deployment recovery journal"
         return 1
     fi
-    if [[ -f "$state/database-write" ]]; then
-        if [[ -e "$state/x-ui.db" || -e "$state/db-directory" ]]; then
-            if [[ ! -s "$state/x-ui.db" || ! -s "$state/db-directory" ]] ||
-               [[ "$(sqlite3 -batch -bail -readonly "$state/x-ui.db" 'PRAGMA integrity_check;')" != ok ]]; then
-                deployment_error "Database snapshot failed its integrity check; database was preserved"
-                return 1
-            fi
-        fi
-    fi
-    if systemctl is-active --quiet x-ui.service && ! systemctl stop x-ui.service; then
-        deployment_error "Cannot stop x-ui.service to restore SQLite"
+    if ! phase=$(deployment_read_phase "$state") || [[ "$phase" == activating || "$phase" == complete ]]; then
+        deployment_error "Unknown SQLite recovery phase; database was preserved"
         return 1
     fi
-    if [[ -f "$state/database-write" ]]; then
-        deployment_restore_db "$state" || { deployment_error "Database restore failed"; return 1; }
-    fi
-    for ((index=${#paths[@]}-1; index>=0; index--)); do
-        path=${paths[index]}
-        deployment_restore_path "$path" "$state/files/$index" ||
-            { printf 'Restore failed for %s\n' "$path" >&2; failed=1; }
-    done
-    current=$(dpkg-query -W -f='${Version}' nginx 2>/dev/null || :)
-    if [[ -n "$version" && "$version" != "$current" ]]; then
-        shopt -s nullglob
-        packages=("$state"/nginx_*.deb)
-        shopt -u nullglob
-        if (( ${#packages[@]} != 1 )) || ! dpkg --force-confold -i "${packages[0]}"; then
-            printf 'Restore failed for Nginx package %s\n' "$version" >&2
-            failed=1
+    if [[ "$phase" == replacing ]]; then
+        if [[ ! -f "$state/database-origin" || -L "$state/database-origin" ]] ||
+           ! original=$(< "$state/database-origin"); then
+            deployment_error "Missing SQLite recovery metadata; database was preserved"
+            return 1
+        fi
+        case "$original" in
+            existing)
+                if [[ ! -f "$state/db-directory" || -L "$state/db-directory" ||
+                      ! "$(< "$state/db-directory")" =~ ^[0-7]{3,4}\ [0-9]+\ [0-9]+$ ]] ||
+                   ! deployment_valid_database "$state/x-ui.db"; then
+                    deployment_error "Database snapshot or metadata is invalid; database was preserved"
+                    return 1
+                fi ;;
+            absent)
+                if [[ -e "$state/x-ui.db" || -L "$state/x-ui.db" ||
+                      -e "$state/db-directory" || -L "$state/db-directory" ]]; then
+                    deployment_error "Conflicting SQLite recovery metadata; database was preserved"
+                    return 1
+                fi
+                if [[ -e "$state/db-empty-directory" || -L "$state/db-empty-directory" ]]; then
+                    [[ -f "$state/db-empty-directory" && ! -L "$state/db-empty-directory" &&
+                       "$(< "$state/db-empty-directory")" =~ ^[0-7]{3,4}\ [0-9]+\ [0-9]+$ ]] || return 1
+                fi ;;
+            *) return 1 ;;
+        esac
+        if [[ -n "${LIB_DIR:-}" ]]; then
+            python3 "$LIB_DIR/panel_db.py" target || return 1
+        fi
+        deployment_stop_panel && deployment_restore_db "$state" "$original" &&
+            deployment_phase "$state" db_restored ||
+            { deployment_error "Database restore failed"; return 1; }
+    elif [[ "$phase" == preparing || "$phase" == legacy ]]; then
+        deployment_stop_panel || return 1
+        if [[ "$phase" == preparing ]]; then
+            deployment_phase "$state" db_restored || return 1
         fi
     fi
-    systemctl daemon-reload || failed=1
+    if [[ "$phase" != services_pending ]]; then
+        for ((index=${#paths[@]}-1; index>=0; index--)); do
+            path=${paths[index]}
+            deployment_restore_path "$path" "$state/files/$index" ||
+                { printf 'Restore failed for %s\n' "$path" >&2; failed=1; }
+        done
+        current=$(dpkg-query -W -f='${Version}' nginx 2>/dev/null || :)
+        if [[ -n "$version" && "$version" != "$current" ]]; then
+            shopt -s nullglob
+            packages=("$state"/nginx_*.deb)
+            shopt -u nullglob
+            if (( ${#packages[@]} != 1 )) || ! dpkg --force-confold -i "${packages[0]}"; then
+                printf 'Restore failed for Nginx package %s\n' "$version" >&2
+                failed=1
+            fi
+        fi
+        (( failed == 0 )) && systemctl daemon-reload || return 1
+        if [[ "$phase" != legacy ]]; then
+            deployment_phase "$state" services_pending || return 1
+        fi
+    fi
+    deployment_release_panel || return 1
     while read -r unit active enabled; do
         case "$enabled" in
             enabled) systemctl enable "$unit" || failed=1 ;;
@@ -191,7 +344,12 @@ deployment_rollback() {
                 fi ;;
         esac
         if [[ "$active" == active ]]; then
-            systemctl reload-or-restart "$unit" && systemctl is-active --quiet "$unit" ||
+            if [[ "$unit" == x-ui.service ]]; then
+                systemctl start "$unit" || failed=1
+            else
+                systemctl reload-or-restart "$unit" || failed=1
+            fi
+            systemctl is-active --quiet "$unit" ||
                 { printf 'Restore failed for service %s\n' "$unit" >&2; failed=1; }
         elif systemctl is-active --quiet "$unit"; then
             systemctl stop "$unit" || failed=1
@@ -218,7 +376,81 @@ deployment_rollback() {
         done < "$state/listeners"
     fi
     (( failed == 0 )) || return 1
-    rm -f -- "$STATE_DIR/active"
+    if [[ "$phase" == legacy ]]; then
+        rm -f -- "$STATE_DIR/active" && sync -f "$STATE_DIR"
+    else
+        DEPLOYMENT="$state" deployment_commit
+    fi
+}
+
+deployment_activate() {
+    local state="$1" configuration domain panel_port panel_path xhttp_port CERT_DIR
+    local XHTTP_DOWNLOAD_PATH XHTTP_CONFIG_PATH download_password ports port attempt ready=n
+    configuration=$(jq -er '
+        def port: type == "number" and floor == . and . >= 1024 and . <= 65535;
+        if (.domain | test("^[A-Za-z0-9.-]+$")) and (.panel_path | test("^[A-Za-z0-9_-]+$"))
+           and (.panel_port | port) and (.xhttp_port | port)
+           and ([.inbounds.self_raw.port,.inbounds.self_xhttp.port,
+                 .inbounds.classic_raw.port,.inbounds.classic_xhttp.port] | all(.[]; port))
+        then [.domain,.panel_port,.panel_path,.xhttp_port,.xhttp_download_path,.xhttp_config_path,
+              ([.inbounds.self_raw.port,.inbounds.self_xhttp.port,
+                .inbounds.classic_raw.port,.inbounds.classic_xhttp.port] | join(" "))] | @tsv
+        else error("invalid activation parameters") end
+    ' "$STATE_DIR/config.json") || return 1
+    IFS=$'\t' read -r domain panel_port panel_path xhttp_port XHTTP_DOWNLOAD_PATH XHTTP_CONFIG_PATH ports <<< "$configuration"
+    read -r CERT_DIR < "$state/cert-directory" || return 1
+    [[ "$CERT_DIR" =~ ^/etc/letsencrypt/live/[A-Za-z0-9.-]+$ ]] || return 1
+    python3 "$LIB_DIR/panel_db.py" target &&
+        [[ -s "$XUIDB" && -f "$STATE_DIR/credentials" ]] &&
+        nginx -t && deployment_release_panel &&
+        systemctl enable x-ui.service && systemctl start x-ui.service || return 1
+    for attempt in {1..20}; do
+        if check_listener "$panel_port" t loopback x-ui &&
+            check_listener "$xhttp_port" t loopback xray && check_listener 443 u present xray; then
+            ready=y
+            break
+        fi
+        sleep 1
+    done
+    [[ "$ready" == y ]] || { deployment_error "Panel or VPN listener did not pass readiness checks"; return 1; }
+    for port in $ports; do
+        check_listener "$port" t loopback xray || return 1
+    done
+    [[ "$(sqlite3 -batch -bail -readonly "$XUIDB" "SELECT value FROM settings WHERE key='subEnable';")" == false ]] &&
+        systemctl reload-or-restart nginx.service || return 1
+    if [[ "$XHTTP_DOWNLOAD_PATH" != none ]]; then
+        download_password=$(sed -n 's/^xHTTP Download Password: //p' "$STATE_DIR/credentials") &&
+            [[ "$download_password" =~ ^[a-f0-9]{48}$ ]] ||
+            { deployment_error "Missing xHTTP download credentials"; return 1; }
+    fi
+    ready=n
+    # Nginx accepts reload before its new workers are ready. Check the panel
+    # endpoint and the authenticated download through the new routes together.
+    for attempt in {1..25}; do
+        if curl --noproxy '*' -fsS --max-time 3 --resolve "$domain:443:127.0.0.1" \
+                "https://$domain/$panel_path/csrf-token" 2>/dev/null |
+                jq -e '.obj | type == "string" and length > 0' >/dev/null 2>&1 &&
+            { [[ "$XHTTP_DOWNLOAD_PATH" == none ]] || check_xhttp_download 2>/dev/null; }; then
+            ready=y
+            break
+        fi
+        sleep 0.2
+    done
+    [[ "$ready" == y ]] ||
+        { deployment_error "Public panel or authenticated xHTTP download failed its readiness check"; return 1; }
+    /usr/bin/python3 "$LIB_DIR/certificate_probe.py" "$domain" "$CERT_DIR/fullchain.pem" &&
+        python3 "$LIB_DIR/reality.py" audit "$XUIDB" "$STATE_DIR/config.json" &&
+        DEPLOYMENT="$state" deployment_commit
+}
+
+deployment_resume() {
+    local state="$1" phase
+    phase=$(deployment_read_phase "$state") || return 1
+    case "$phase" in
+        activating) deployment_activate "$state" ;;
+        complete) DEPLOYMENT="$state" deployment_commit ;;
+        *) deployment_rollback "$state" ;;
+    esac
 }
 
 deployment_exit() {
@@ -226,7 +458,9 @@ deployment_exit() {
     trap - EXIT
     if [[ -n "$DEPLOYMENT" && -f "$STATE_DIR/active" ]]; then
         if state=$(deployment_active); then
-            if ! deployment_rollback "$state"; then
+            if [[ "$(deployment_read_phase "$state")" == activating ]]; then
+                printf 'Activation incomplete. Recovery data: %s\n' "$state" >&2
+            elif ! deployment_resume "$state"; then
                 printf 'Rollback incomplete. Recovery data: %s\n' "$state" >&2
             fi
         else
@@ -238,10 +472,71 @@ deployment_exit() {
 }
 
 deployment_commit() {
-    sync -f "$STATE_DIR"
-    rm -f -- "$STATE_DIR/active"
-    sync -f "$STATE_DIR"
+    if [[ "$(deployment_read_phase "$DEPLOYMENT")" != complete ]]; then
+        deployment_phase "$DEPLOYMENT" complete || return 1
+    fi
+    sync -f "$DEPLOYMENT" &&
+        rm -f -- "$STATE_DIR/active" && sync -f "$STATE_DIR" || return 1
     DEPLOYMENT=""
+    deployment_prune_completed || printf 'Could not prune completed deployment data\n' >&2
+}
+
+deployment_prune_completed() {
+    local policy="${1:-retain}" state id active="" finished newest="" newest_time=0 now
+    local -a completed=()
+    if [[ -e "$STATE_DIR/active" || -L "$STATE_DIR/active" ]]; then
+        active=$(deployment_active) || return 1
+    fi
+    now=$(date +%s) || return 1
+    for state in "$STATE_DIR"/transaction.*; do
+        id=${state##*/}
+        [[ "$id" =~ ^transaction\.[a-zA-Z0-9]+$ && "$state" != "$active" &&
+           -d "$state" && ! -L "$state" && -O "$state" &&
+           "$(deployment_read_phase "$state")" == complete ]] || continue
+        completed+=("$state")
+        [[ "$policy" == retain && -s "$state/x-ui.db" && -f "$state/x-ui.db" && ! -L "$state/x-ui.db" &&
+           -f "$state/database-origin" && ! -L "$state/database-origin" &&
+           "$(< "$state/database-origin")" == existing ]] || continue
+        finished=$(stat -c %Y -- "$state/phase") || return 1
+        if (( now - finished < 604800 && finished >= newest_time )); then
+            newest="$state"
+            newest_time=$finished
+        fi
+    done
+    for state in "${completed[@]}"; do
+        if [[ "$state" == "$newest" ]]; then
+            find "$state" -mindepth 1 -maxdepth 1 ! -name x-ui.db ! -name phase ! -name version ! -name database-origin \
+                -exec rm -rf -- {} + || return 1
+        else
+            rm -rf -- "$state" || return 1
+        fi
+    done
+}
+
+deployment_install_pruner() {
+    [[ "$STATE_DIR" =~ ^/[A-Za-z0-9_./-]+$ ]] || return 1
+    cat > "$BACKUP_SERVICE" <<'EOF'
+[Unit]
+Description=Prune completed vpn-script SQLite snapshots
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -c 'set -eu; source /usr/local/lib/vpn-script/deployment.sh; [[ -d "$$STATE_DIR" && ! -L "$$STATE_DIR" && ! -L "$$STATE_DIR/lock" ]]; exec 9>>"$$STATE_DIR/lock"; flock -n -E 75 9 || exit $$?; deployment_prune_completed'
+SuccessExitStatus=75
+EOF
+    printf 'Environment=STATE_DIR=%s\n' "$STATE_DIR" >> "$BACKUP_SERVICE"
+    cat > "$BACKUP_TIMER" <<'EOF'
+[Unit]
+Description=Expire completed vpn-script SQLite snapshots
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload && systemctl enable --now "${BACKUP_TIMER##*/}"
 }
 
 resource_digest() {
@@ -399,6 +694,9 @@ deployment_uninstall() {
         "$STATE_DIR/credentials" /etc/ufw/user.rules /etc/ufw/user6.rules /etc/nginx/nginx.conf
     trap 'deployment_exit "$?"' EXIT
     for path in "${paths[@]}"; do
+        if [[ "$path" == "$BACKUP_TIMER" ]]; then
+            systemctl disable --now "${BACKUP_TIMER##*/}"
+        fi
         if [[ "$path" == /etc/systemd/system/x-ui.service ]]; then
             if systemctl is-active --quiet x-ui.service; then systemctl stop x-ui.service; fi
             if systemctl is-enabled --quiet x-ui.service; then systemctl disable x-ui.service; fi
@@ -424,5 +722,6 @@ deployment_uninstall() {
     fi
     rm -f -- "$STATE_DIR/owned" "$STATE_DIR/config.json" "$STATE_DIR/credentials"
     deployment_commit
+    deployment_prune_completed remove
     printf 'Managed VPN resources removed\n'
 }

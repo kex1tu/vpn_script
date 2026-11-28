@@ -290,6 +290,7 @@ def client_secret(db, inbound, protocol):
         row = db.execute(
             f"SELECT c.{column} FROM clients c JOIN client_inbounds ci ON c.id=ci.client_id "
             f"WHERE ci.inbound_id=? AND c.enable=1 AND c.{column} <> '' "
+            "AND NOT EXISTS (SELECT 1 FROM client_traffics ct WHERE ct.email=c.email AND ct.enable=0) "
             "AND (coalesce(c.expiry_time,0) <= 0 OR c.expiry_time > strftime('%s','now')*1000) ORDER BY c.id LIMIT 1",
             (inbound[0],),
         ).fetchone()
@@ -402,7 +403,7 @@ def main():
     routing.add_argument("block_ru", choices=("y", "n"))
     routing.add_argument("provider", choices=("none", *PROVIDERS))
     routing.add_argument("adopt", choices=("y", "n"))
-    for action in ("links", "xhttp-config"):
+    for action in ("links", "xhttp-config", "export"):
         export = actions.add_parser(action)
         export.add_argument("db")
         export.add_argument("domain")
@@ -426,12 +427,18 @@ def main():
         elif args.action == "validate":
             with closing(open_db(args.db, "ro")) as db:
                 validate_runtime(db, args.port, args.binary, args.output)
-        elif args.action == "links":
-            with closing(open_db(args.db, "ro")) as db:
-                print(*export_links(db, args.domain, args.port), sep="\n")
         else:
             with closing(open_db(args.db, "ro")) as db:
-                print(json.dumps(export_xhttp_config(db, args.domain, args.port), indent=2))
+                db.execute("BEGIN")
+                if args.action == "links":
+                    print(*export_links(db, args.domain, args.port), sep="\n")
+                elif args.action == "xhttp-config":
+                    print(json.dumps(export_xhttp_config(db, args.domain, args.port), indent=2))
+                else:
+                    print(json.dumps({
+                        "config": export_xhttp_config(db, args.domain, args.port),
+                        "links": export_links(db, args.domain, args.port),
+                    }))
     except ConfigError as error:
         print(f"vpn-script: {error}", file=sys.stderr)
         return 1

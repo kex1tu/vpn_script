@@ -74,6 +74,38 @@ for os in ${QA_IMAGES:-jammy noble bookworm}; do
             python3 /source/tests/external-client.py
             python3 /source/tests/reality-negative.py /fixture/credentials' >> "$output/$os.log" 2>&1
         printf 'PASS external clients %s/%s\n' "$os" "$phase"
+        if [[ "$phase" == fresh ]]; then
+            docker exec "$server" bash -euc '
+                state=/var/lib/vpn-script
+                lineage=/etc/letsencrypt/live/test.example.com
+                hook=/etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
+                before=$(systemctl show --property=MainPID --value x-ui.service)
+                exec 9>>"$state/lock"
+                flock -n 9
+                test ! -e "$state/active"
+                printf "transaction.qaRenewal\n" > "$state/active"
+                RENEWED_LINEAGE="$lineage" bash "$hook" 9>&- &
+                renewal=$!
+                sleep 0.2
+                kill -0 "$renewal"
+                exec 9>&-
+                if wait "$renewal"; then exit 1; fi
+                test "$(systemctl show --property=MainPID --value x-ui.service)" = "$before"
+                exec 9>>"$state/lock"
+                flock -n 9
+                rm "$state/active"
+                exec 9>&-
+                openssl req -x509 -nodes -days 365 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+                    -subj /CN=localhost -addext subjectAltName=DNS:localhost,DNS:test.example.com,IP:127.0.0.1 \
+                    -keyout "$lineage/privkey.pem" -out "$lineage/fullchain.pem" >/dev/null 2>&1
+                cp "$lineage/fullchain.pem" "$lineage/chain.pem"
+                cp "$lineage/fullchain.pem" /usr/local/share/ca-certificates/qa.crt
+                update-ca-certificates >/dev/null 2>&1
+                RENEWED_LINEAGE="$lineage" bash "$hook"
+                test "$(systemctl show --property=MainPID --value x-ui.service)" != "$before"
+            ' >> "$output/$os.log" 2>&1
+            printf 'PASS real systemd TLS renewal serializes with deployment on %s\n' "$os"
+        fi
     done
     docker stop "$server" "$target" >/dev/null
     running=n

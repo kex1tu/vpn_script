@@ -27,12 +27,29 @@ set -eu
 exec 9>&-
 command=$1; shift
 case "$command" in
+    show-environment) exit 0 ;;
     show)
         unit=${!#}
+        load=not-found
         if [[ -f "/etc/systemd/system/$unit" || -f "/lib/systemd/system/$unit" || -f "/usr/lib/systemd/system/$unit" ]]; then
-            printf 'loaded\n'
+            load=loaded
+        fi
+        if [[ "$*" == *--value* ]]; then
+            case "$1" in
+                --property=LoadState) printf '%s\n' "$load" ;;
+                --property=ActiveState) printf 'inactive\n' ;;
+                --property=MainPID|--property=ControlPID) printf '0\n' ;;
+                --property=Job) : ;;
+                *) exit 2 ;;
+            esac
         else
-            printf 'not-found\n'
+            printf 'LoadState=%s\nNeedDaemonReload=no\n' "$load"
+            if [[ "$load" == loaded ]]; then
+                printf 'ExecStart={ path=/usr/local/x-ui/x-ui ; argv[]=/usr/local/x-ui/x-ui run ; }\nMainPID=0\n'
+                for property in Environment EnvironmentFiles PassEnvironment UnsetEnvironment RootDirectory RootImage BindPaths BindReadOnlyPaths TemporaryFileSystem; do
+                    printf '%s=\n' "$property"
+                done
+            fi
         fi
         exit 0 ;;
     daemon-reload) exit 0 ;;
@@ -87,6 +104,19 @@ case "$command" in
     start) active || start ;;
     restart) stop; start ;;
     reload|reload-or-restart)
+        if [[ "$unit" == nginx && -f "$QA_SERVICES/kill-activation" ]]; then
+            rm "$QA_SERVICES/kill-activation"
+            kill -KILL "$PPID"
+            exit 137
+        fi
+        if [[ "$unit" == nginx && -f "$QA_SERVICES/delay-activation-reload" ]]; then
+            pending=$(cat /var/lib/vpn-script/active)
+            if [[ $(cat "/var/lib/vpn-script/$pending/phase") == activating ]]; then
+                rm "$QA_SERVICES/delay-activation-reload"
+                (sleep 0.6; nginx -s reload) &
+                exit 0
+            fi
+        fi
         if [[ "$unit" == nginx ]] && active; then nginx -s reload; else active || start; fi ;;
     *) printf 'Unsupported service shim command\n' >&2; exit 2 ;;
 esac
@@ -107,14 +137,15 @@ chmod 755 "$fixture/bin/"*
 cat > "$fixture/bin/sqlite3" <<'MOCK'
 #!/bin/bash
 set -eu
-if [[ "${!#}" == /etc/x-ui/x-ui.db && -f "$QA_SERVICES/sqlite-fault" ]]; then
+if [[ "${!#}" == /var/lib/vpn-script/transaction.*/candidate/x-ui.db && -f "$QA_SERVICES/sqlite-fault" ]]; then
+    database=${!#}
     input=$(mktemp)
     cat > "$input"
     if grep -q '^BEGIN IMMEDIATE;' "$input"; then
         mode=$(cat "$QA_SERVICES/sqlite-fault")
         rm "$QA_SERVICES/sqlite-fault"
         case "$mode" in
-            readonly) /usr/bin/sqlite3 -batch -bail -readonly /etc/x-ui/x-ui.db < "$input"; result=$? ;;
+            readonly) /usr/bin/sqlite3 -batch -bail -readonly "$database" < "$input"; result=$? ;;
             kill) kill -KILL "$PPID"; result=137 ;;
             *) exit 2 ;;
         esac
@@ -246,6 +277,28 @@ if [[ -z "${QA_LEGACY_DB:-}" ]]; then
 fi
 printf 'PASS Real installer clean deployment and repeat preserve normalized clients and credentials\n'
 if [[ "${QA_CLIENT_TESTS:-n}" == y ]]; then python3 "$repo/tests/client-smoke.py" /var/lib/vpn-script/credentials; fi
+
+# Rotate the normalized credentials and leave the old JSON untouched, as can
+# happen on the pinned panel. Reinstallation must preserve the current values.
+sqlite3 -bail /etc/x-ui/x-ui.db <<'SQL'
+UPDATE clients SET uuid='44444444-4444-4444-8444-444444444444',sub_id='qa-rotated-xhttp'
+WHERE id IN (SELECT ci.client_id FROM client_inbounds ci JOIN inbounds i ON i.id=ci.inbound_id
+             WHERE i.protocol='vless' AND json_extract(i.stream_settings,'$.security')='none');
+UPDATE clients SET auth='qa-rotated-hy2',sub_id='qa-rotated-hy2'
+WHERE id IN (SELECT ci.client_id FROM client_inbounds ci JOIN inbounds i ON i.id=ci.inbound_id
+             WHERE i.protocol='hysteria');
+SQL
+first=$(sqlite3 /etc/x-ui/x-ui.db 'SELECT id,email,uuid,auth,sub_id FROM clients ORDER BY id')
+first_links=$(sqlite3 /etc/x-ui/x-ui.db 'SELECT client_id,inbound_id,flow_override FROM client_inbounds ORDER BY client_id,inbound_id')
+touch "$QA_SERVICES/delay-activation-reload"
+bash "$repo/script.sh" "${args[@]}" > "$fixture/rotation.log" 2>&1 ||
+    { cat "$fixture/rotation.log"; exit 1; }
+[[ ! -e "$QA_SERVICES/delay-activation-reload" ]]
+[[ "$first" == "$(sqlite3 /etc/x-ui/x-ui.db 'SELECT id,email,uuid,auth,sub_id FROM clients ORDER BY id')" ]]
+[[ "$first_links" == "$(sqlite3 /etc/x-ui/x-ui.db 'SELECT client_id,inbound_id,flow_override FROM client_inbounds ORDER BY client_id,inbound_id')" ]]
+first=$(sqlite3 /etc/x-ui/x-ui.db 'SELECT id,email,uuid,auth FROM clients ORDER BY id')
+if [[ "${QA_CLIENT_TESTS:-n}" == y ]]; then python3 "$repo/tests/client-smoke.py" /var/lib/vpn-script/credentials; fi
+printf 'PASS Retained rotated credentials, subscription IDs and client links across reinstall\n'
 reality_identity=$(sqlite3 /etc/x-ui/x-ui.db "SELECT id,tag,port,json_extract(stream_settings,'\$.realitySettings.privateKey'),json_extract(stream_settings,'\$.realitySettings.shortIds'),json_extract(stream_settings,'\$.xhttpSettings.path') FROM inbounds WHERE json_extract(stream_settings,'\$.security')='reality' ORDER BY id;" | sha256sum)
 without_target=()
 for ((index=0; index<${#args[@]}; index+=2)); do
@@ -400,12 +453,35 @@ if bash "$repo/script.sh" "${args[@]}" > "$fixture/failure.log" 2>&1; then
     printf 'Installer accepted a failed service start\n' >&2
     exit 1
 fi
-if [[ -e /var/lib/vpn-script/active ]]; then
-    cat "$fixture/failure.log"
+pending=$(cat /var/lib/vpn-script/active)
+[[ $(cat "/var/lib/vpn-script/$pending/phase") == activating ]]
+systemctl start x-ui.service
+panel_pid=$(cat "$QA_SERVICES/x-ui.pid")
+(
+    exec 9>>/var/lib/vpn-script/lock
+    flock -n 9
+    RENEWED_LINEAGE=/etc/letsencrypt/live/test.example.com \
+        bash /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh 9>&- &
+    renewal=$!
+    sleep 0.2
+    kill -0 "$renewal"
+    exec 9>&-
+    if wait "$renewal"; then exit 1; fi
+) > "$fixture/renewal-during-activation.log" 2>&1
+[[ "$(cat "$QA_SERVICES/x-ui.pid")" == "$panel_pid" ]]
+sqlite3 -bail /etc/x-ui/x-ui.db 'CREATE TABLE qa_after_activation (value TEXT); INSERT INTO qa_after_activation VALUES ("recorded");'
+touch "$QA_SERVICES/kill-activation"
+if bash "$repo/script.sh" > "$fixture/killed-activation.log" 2>&1; then
+    printf 'Did not interrupt the activation retry\n' >&2
     exit 1
 fi
+[[ ! -e "$QA_SERVICES/kill-activation" && $(cat "/var/lib/vpn-script/$pending/phase") == activating ]]
+bash "$repo/script.sh" > "$fixture/resume.log" 2>&1 ||
+    { cat "$fixture/failure.log" "$fixture/resume.log"; exit 1; }
+[[ ! -e /var/lib/vpn-script/active ]]
+[[ $(sqlite3 /etc/x-ui/x-ui.db 'SELECT value FROM qa_after_activation') == recorded ]]
 [[ "$first" == "$(sqlite3 /etc/x-ui/x-ui.db 'SELECT id,email,uuid,auth FROM clients ORDER BY id')" ]]
-printf 'PASS Failed service start restores the previous database and deployment\n'
+printf 'PASS Recovery after service-start failure activates the deployment and preserves subsequent writes\n'
 bash "$repo/audit.sh" > "$fixture/restored-audit.log" 2>&1 || {
     cat "$fixture/failure.log" "$fixture/restored-audit.log"; exit 1;
 }

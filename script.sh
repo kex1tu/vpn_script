@@ -107,9 +107,14 @@ if [[ "$DRY_RUN" != y ]]; then
             deployment_error "Cannot read the deployment recovery journal"
             exit 1
         fi
-        if ! deployment_rollback "$pending_deployment"; then
-            printf 'Rollback incomplete. Recovery data: %s\n' "$pending_deployment" >&2
+        if ! pending_phase=$(deployment_read_phase "$pending_deployment") ||
+           ! deployment_resume "$pending_deployment"; then
+            printf 'Recovery incomplete. Recovery data: %s\n' "$pending_deployment" >&2
             exit 1
+        fi
+        if [[ "$pending_phase" == activating || "$pending_phase" == complete ]]; then
+            msg_ok "Interrupted deployment completed"
+            exit 0
         fi
     fi
     ssh_migration_rollback_expired
@@ -122,6 +127,7 @@ if [[ "$UNINSTALL" == y ]]; then
     deployment_uninstall
     exit
 fi
+python3 "$LIB_DIR/panel_db.py" target
 Pak=apt-get
 
 arch() {
@@ -488,12 +494,16 @@ managed_files=(
     /etc/systemd/system/nginx.service.d/vpn-script.conf
     /etc/systemd/system/x-ui.service.d/vpn-script.conf
     /etc/systemd/system/x-ui.service
+    "$PANEL_GUARD"
+    "$BACKUP_SERVICE"
+    "$BACKUP_TIMER"
     /usr/local/sbin/vpn-script
     /usr/local/lib/vpn-script/deployment.sh
     /usr/local/lib/vpn-script/download.sh
     /usr/local/lib/vpn-script/versions.conf
     /usr/local/lib/vpn-script/ssh.sh
     /usr/local/lib/vpn-script/xray_config.py
+    /usr/local/lib/vpn-script/panel_db.py
     /usr/local/lib/vpn-script/reality.py
     /usr/local/lib/vpn-script/release.sh
     /usr/local/lib/vpn-script/certificate_probe.py
@@ -575,7 +585,7 @@ nginx_actual=$(nginx -v 2>&1)
 prepare_panel_release
 install_geodata /usr/local/x-ui/bin prepare
 allow_web_ports
-if systemctl is-active --quiet x-ui.service; then systemctl stop x-ui.service; fi
+deployment_block_panel
 
 ##################################generate ports and paths#############################################################
 declare -A USED_PORTS=()
@@ -781,7 +791,7 @@ if [[ ! -e "$CERT_DIR" ]]; then
         exit 1
     else
         certbot certonly --webroot -w "$ACME_WEBROOT" --non-interactive --agree-tos \
-            --register-unsafely-without-email --cert-name "$domain" -d "$domain"
+            --no-directory-hooks --register-unsafely-without-email --cert-name "$domain" -d "$domain"
     fi
 fi
 certificate_ok "$CERT_DIR" || { deployment_error "Existing certificate or key is not valid for $domain"; exit 1; }
@@ -791,6 +801,12 @@ cat > /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh << EOF
 #!/bin/bash
 set -euo pipefail
 [[ "\${RENEWED_LINEAGE:-}" == "$CERT_DIR" ]] || exit 0
+exec 9>>"$STATE_DIR/lock"
+flock -w 120 9
+if [[ -e "$STATE_DIR/active" || -L "$STATE_DIR/active" || -e "$STATE_DIR/panel-start-blocked" ]]; then
+    printf 'vpn-script: resume the active deployment before restarting x-ui for TLS renewal\\n' >&2
+    exit 1
+fi
 nginx -t
 systemctl reload nginx.service
 systemctl restart x-ui.service
@@ -1023,7 +1039,7 @@ ln -sfn "/etc/nginx/sites-available/${domain}" "/etc/nginx/sites-enabled/${domai
 nginx -t
 systemctl reload-or-restart nginx.service
 
-publish_panel_route() {
+prepare_panel_route() {
     cat > /etc/nginx/snippets/vpn-script-panel.conf << EOF
 
 	location = /${panel_path} {
@@ -1049,41 +1065,36 @@ EOF
         render_xhttp_download >> /etc/nginx/snippets/vpn-script-panel.conf
     fi
     nginx -t
-    systemctl reload-or-restart nginx.service
 }
 
 ########################################Update X-UI Port/Path for first INSTALL#########################
+panel_candidate_status() {
+    local status
+    status=$(panel_candidate setting -show 2>"$DEPLOYMENT/panel-errors") || return 1
+    if [[ -s "$DEPLOYMENT/panel-errors" ]] ||
+       [[ "$(grep -Ec '^hasDefaultCredential: (true|false)$' <<< "$status")" != 1 ]]; then
+        deployment_error "Cannot verify existing panel credentials or initialize the panel schema"
+        return 1
+    fi
+    printf '%s\n' "$status"
+}
+
 UPDATE_XUIDB(){
     [[ -f "$XUIDB" ]] || { deployment_error "Panel database is missing"; return 1; }
-    chmod 700 /etc/x-ui
     chmod 600 "$XUIDB"
-    XRAY_BIN=$(xray_bin)
-    [[ -x "$XRAY_BIN" ]] || { deployment_error "Xray binary is missing"; return 1; }
-    client_id=$("$XRAY_BIN" uuid)
-    hy2_auth=$(gen_random_string 32)
-    vlessenc_output=$("$XRAY_BIN" vlessenc)
-    vless_decryption=$(printf '%s\n' "$vlessenc_output" | sed -n 's/.*"decryption": "\([^"]*\)".*/\1/p' | tail -1)
-    vless_encryption=$(printf '%s\n' "$vlessenc_output" | sed -n 's/.*"encryption": "\([^"]*\)".*/\1/p' | tail -1)
-    if [[ -z "$vless_encryption" || -z "$vless_decryption" ]]; then
-        deployment_error "Cannot derive VLESS client and server encryption"
-        return 1
-    fi
-    local status inbound_count
-    status=$(/usr/local/x-ui/x-ui setting -show 2>"$DEPLOYMENT/panel-errors")
-    if [[ -s "$DEPLOYMENT/panel-errors" ]] || ! grep -Eq '^hasDefaultCredential: (true|false)$' <<< "$status"; then
-        deployment_error "Cannot verify existing panel credentials"
-        return 1
-    fi
+    local status inbound_count XRAY_BIN client_id hy2_id hy2_auth xhttp_sub hy2_sub
+    local vlessenc_output vless_decryption vless_encryption
+    status=$(panel_candidate_status)
     if [[ ! -f "$DEPLOYMENT/x-ui.db" ]] || grep -Fxq 'hasDefaultCredential: true' <<< "$status"; then
-        /usr/local/x-ui/x-ui setting -username "$config_username" -password "$config_password" >"$DEPLOYMENT/panel-settings" 2>&1
+        panel_candidate setting -username "$config_username" -password "$config_password" >"$DEPLOYMENT/panel-settings" 2>&1
         [[ "$(sqlite3 -batch -bail -readonly "$XUIDB" 'SELECT username FROM users ORDER BY id LIMIT 1;')" == "$config_username" ]] ||
             { deployment_error "Panel credential update did not take effect"; return 1; }
     else
         config_username=""
         config_password=""
     fi
-    status=$(/usr/local/x-ui/x-ui setting -show 2>"$DEPLOYMENT/panel-errors")
-    if [[ -s "$DEPLOYMENT/panel-errors" ]] || ! grep -Fxq 'hasDefaultCredential: false' <<< "$status"; then
+    status=$(panel_candidate_status)
+    if ! grep -Fxq 'hasDefaultCredential: false' <<< "$status"; then
         deployment_error "Panel still has standard credentials"
         return 1
     fi
@@ -1098,6 +1109,20 @@ COMMIT;
 EOF
     inbound_count=$(sqlite3 -batch -bail -readonly "$XUIDB" 'SELECT count(*) FROM inbounds;')
         if [[ "$inbound_count" -eq 0 ]]; then
+            XRAY_BIN=$(xray_bin)
+            [[ -x "$XRAY_BIN" ]] || { deployment_error "Xray binary is missing"; return 1; }
+            client_id=$("$XRAY_BIN" uuid)
+            hy2_id=$("$XRAY_BIN" uuid)
+            hy2_auth=$(gen_random_string 32)
+            xhttp_sub=$(gen_random_string 24)
+            hy2_sub=$(gen_random_string 24)
+            vlessenc_output=$("$XRAY_BIN" vlessenc)
+            vless_decryption=$(printf '%s\n' "$vlessenc_output" | sed -n 's/.*"decryption": "\([^"]*\)".*/\1/p' | tail -1)
+            vless_encryption=$(printf '%s\n' "$vlessenc_output" | sed -n 's/.*"encryption": "\([^"]*\)".*/\1/p' | tail -1)
+            if [[ -z "$vless_encryption" || -z "$vless_decryption" ]]; then
+                deployment_error "Cannot derive VLESS client and server encryption"
+                return 1
+            fi
             sqlite3 -batch -bail "$XUIDB" <<EOF
 BEGIN IMMEDIATE;
       INSERT INTO "inbounds" ("user_id","up","down","total","remark","enable","expiry_time","listen","port","protocol","settings","stream_settings","tag","sniffing") VALUES ( 
@@ -1121,7 +1146,7 @@ BEGIN IMMEDIATE;
       "expiryTime": 0,
       "enable": true,
       "tgId": 0,
-      "subId": "first",
+      "subId": "${xhttp_sub}",
       "comment": "",
       "reset": 0,
       "created_at": 1788682100924,
@@ -1161,7 +1186,7 @@ BEGIN IMMEDIATE;
     "scStreamUpServerSecs": "20-80",
     "uplinkHTTPMethod": "POST",
     "xmux": {
-      "maxConcurrency": 16,
+      "maxConcurrency": "16",
       "cMaxReuseTimes": "300-600",
       "hMaxRequestTimes": "1000-2000",
       "hMaxReusableSecs": "1200-2400",
@@ -1211,9 +1236,10 @@ BEGIN IMMEDIATE;
   ],
   "clients": [
     {
-      "id": "${client_id}",
+      "id": "${hy2_id}",
       "auth": "${hy2_auth}",
       "email": "firstHy2",
+      "subId": "${hy2_sub}",
       "limitIp": 0,
       "totalGB": 0,
       "expiryTime": 0,
@@ -1275,9 +1301,9 @@ BEGIN IMMEDIATE;
 }'
 	     );
 INSERT INTO clients (email,uuid,sub_id,enable,created_at,updated_at) VALUES
-    ('firstX','$client_id','$(gen_random_string 24)',1,strftime('%s','now')*1000,strftime('%s','now')*1000);
+    ('firstX','$client_id','$xhttp_sub',1,strftime('%s','now')*1000,strftime('%s','now')*1000);
 INSERT INTO clients (email,uuid,auth,sub_id,enable,created_at,updated_at) VALUES
-    ('firstHy2','$client_id','$hy2_auth','$(gen_random_string 24)',1,strftime('%s','now')*1000,strftime('%s','now')*1000);
+    ('firstHy2','$hy2_id','$hy2_auth','$hy2_sub',1,strftime('%s','now')*1000,strftime('%s','now')*1000);
 INSERT INTO client_inbounds (client_id,inbound_id,created_at)
     SELECT c.id,i.id,strftime('%s','now')*1000 FROM clients c JOIN inbounds i
         ON (c.email='firstX' AND i.tag='in-${xhttp_port}-tcp') OR (c.email='firstHy2' AND i.tag='in-443-udp');
@@ -1335,58 +1361,44 @@ PYTHON
 #######################################Install and check panel###############################
 install_panel
 install_geodata /usr/local/x-ui/bin
-install -d -m 700 /etc/x-ui
 deployment_prepare_database
-/usr/local/x-ui/x-ui migrate >"$DEPLOYMENT/panel-migrate.log" 2>&1
+live_database="$XUIDB"
+XUIDB="$DEPLOYMENT/candidate/x-ui.db"
+schema=fresh
+if [[ -f "$XUIDB" ]]; then schema=$(python3 "$LIB_DIR/panel_db.py" schema "$XUIDB"); fi
+for panel_log in panel-settings panel-errors; do
+    install -m 600 /dev/null "$DEPLOYMENT/$panel_log"
+done
+case "$schema" in
+    legacy) deployment_migrate_candidate ;;
+    # The pinned legacy migrator reports an empty-slice error for a new DB.
+    # The settings command initializes the pristine schema without importing clients.
+    fresh) panel_candidate_status >/dev/null ;;
+esac
 UPDATE_XUIDB
 python3 "$LIB_DIR/reality.py" apply "$XUIDB" "$domain" "$REALITY_TARGET" \
     "$DEPLOYMENT/reality-ports.json" "$(xray_bin)" "$xhttp_port" > "$DEPLOYMENT/inbounds.json"
 python3 "$LIB_DIR/xray_config.py" routing "$XUIDB" "$xhttp_port" "$BLOCK_RU" "$DNS_PROVIDER" "$ADOPT_LEGACY"
 python3 "$LIB_DIR/xray_config.py" validate "$XUIDB" "$xhttp_port" "$(xray_bin)" "$DEPLOYMENT/xray-check.json"
-systemctl enable x-ui.service
-systemctl start x-ui.service
-ready=n
-for ((attempt=0; attempt<20; attempt++)); do
-    if check_listener "$panel_port" t loopback x-ui &&
-        check_listener "$xhttp_port" t loopback xray &&
-        check_listener 443 u present xray; then
-        ready=y
-        break
-    fi
-    sleep 1
-done
-if [[ "$ready" != y ]]; then
-    deployment_error "Panel or VPN listener did not pass readiness checks"
-    exit 1
-fi
-for reality_port in "${reality_ports[@]}"; do
-    check_listener "$reality_port" t loopback xray || { deployment_error 'REALITY listener is not ready or isolated'; exit 1; }
-done
-if [[ "$(sqlite3 -batch -bail -readonly "$XUIDB" "SELECT value FROM settings WHERE key='subEnable';")" != false ]]; then
-    deployment_error "Subscription server is enabled"
+reference=()
+if [[ -f "$DEPLOYMENT/x-ui.db" ]]; then reference+=("$DEPLOYMENT/x-ui.db"); fi
+python3 "$LIB_DIR/panel_db.py" verify "$XUIDB" "${reference[@]}"
+if ! deployment_valid_database "$XUIDB"; then
+    deployment_error "Candidate SQLite integrity check failed"
     exit 1
 fi
 download_password=""
-install -m 600 /dev/null "$DEPLOYMENT/xhttp.json"
-python3 "$LIB_DIR/xray_config.py" xhttp-config "$XUIDB" "$domain" "$xhttp_port" > "$DEPLOYMENT/xhttp.json"
+for export_file in export.json xhttp.json; do
+    install -m 600 /dev/null "$DEPLOYMENT/$export_file"
+done
+python3 "$LIB_DIR/xray_config.py" export "$XUIDB" "$domain" "$xhttp_port" > "$DEPLOYMENT/export.json"
+jq -e '.config' "$DEPLOYMENT/export.json" > "$DEPLOYMENT/xhttp.json"
+links=$(jq -er '.links[]' "$DEPLOYMENT/export.json")
 "$(xray_bin)" run -test -c "$DEPLOYMENT/xhttp.json" >/dev/null 2>&1 ||
     { deployment_error "Xray rejected the exported xHTTP client configuration"; exit 1; }
 publish_xhttp_file "$DEPLOYMENT/xhttp.json" "$XHTTP_CONFIG_PATH" root 0600
 if [[ "$XHTTP_DOWNLOAD_PATH" != none ]]; then prepare_xhttp_download; fi
-publish_panel_route
-panel_ready=n
-for attempt in {1..25}; do
-    if curl --noproxy '*' -fsS --max-time 3 --resolve "$domain:443:127.0.0.1" "https://$domain/$panel_path/" -o /dev/null 2>/dev/null; then
-        panel_ready=y
-        break
-    fi
-    sleep 0.2
-done
-[[ "$panel_ready" == y ]] || { deployment_error "Public panel route failed its readiness check"; exit 1; }
-if [[ "$XHTTP_DOWNLOAD_PATH" != none ]] && ! check_xhttp_download; then
-    deployment_error "xHTTP download did not enforce authentication or serve the expected file"
-    exit 1
-fi
+prepare_panel_route
 for retired_file in "${retired_files[@]}"; do rm -f -- "$retired_file"; done
 systemctl enable nginx.service
 
@@ -1416,37 +1428,22 @@ EOF
 setup_fail2ban
 
 install -d -m 755 /usr/local/lib/vpn-script
-for helper in deployment.sh download.sh versions.conf ssh.sh xray_config.py reality.py release.sh certificate_probe.py probe-requirements.txt; do
+for helper in deployment.sh download.sh versions.conf ssh.sh xray_config.py panel_db.py reality.py release.sh certificate_probe.py probe-requirements.txt; do
     if [[ "$LIB_DIR/$helper" != "/usr/local/lib/vpn-script/$helper" ]]; then
         install -m 644 "$LIB_DIR/$helper" "/usr/local/lib/vpn-script/$helper"
     fi
 done
-/usr/bin/python3 "$LIB_DIR/certificate_probe.py" "$domain" "$CERT_DIR/fullchain.pem"
 if [[ "$SCRIPT_DIR" != /usr/local/sbin ]]; then
     install -m 755 "${BASH_SOURCE[0]}" /usr/local/sbin/vpn-script
 fi
-links=$(python3 "$LIB_DIR/xray_config.py" links "$XUIDB" "$domain" "$xhttp_port")
 ssh_current=$(ssh_migration_current_port)
 
 ##################################Publish the operation result###########################
-if [[ -z "$config_password" ]]; then
-    creds_source=""
-    if [[ -f "$STATE_DIR/credentials" ]]; then
-        creds_source="$STATE_DIR/credentials"
-    elif [[ -d "$DEPLOYMENT/files" && -f "$DEPLOYMENT/paths" ]]; then
-        creds_idx=$(awk -v target="$STATE_DIR/credentials" '$0 == target { print NR - 1 }' "$DEPLOYMENT/paths")
-        if [[ -n "$creds_idx" && -f "$DEPLOYMENT/files/$creds_idx" ]]; then
-            creds_source="$DEPLOYMENT/files/$creds_idx"
-        fi
-    fi
-    if [[ -n "$creds_source" ]]; then
-        saved_user=$(sed -n -E 's/^Username:[[:space:]]*(.*)$/\1/p' "$creds_source" | head -n1 || true)
-        saved_pass=$(sed -n -E 's/^Password:[[:space:]]*(.*)$/\1/p' "$creds_source" | head -n1 || true)
-        db_user=$(sqlite3 -batch -bail -readonly "$XUIDB" 'SELECT username FROM users ORDER BY id LIMIT 1;' 2>/dev/null || true)
-        if [[ -n "$saved_user" && -n "$saved_pass" && -n "$db_user" && "$saved_user" == "$db_user" ]]; then
-            config_username="$saved_user"
-            config_password="$saved_pass"
-        fi
+if [[ -z "$config_password" && -f "$STATE_DIR/credentials" ]]; then
+    verified=$(python3 "$LIB_DIR/panel_db.py" credentials "$XUIDB" "$STATE_DIR/credentials")
+    if [[ -n "$verified" ]]; then
+        config_username=${verified%%$'\n'*}
+        config_password=${verified#*$'\n'}
     fi
 fi
 install -m 600 /dev/null "$STATE_DIR/credentials.new"
@@ -1475,9 +1472,15 @@ print(json.dumps({
 }, indent=2))
 PYTHON
 mv -f -- "$STATE_DIR/config.json.new" "$STATE_DIR/config.json"
-python3 "$LIB_DIR/reality.py" audit "$XUIDB" "$STATE_DIR/config.json"
+deployment_install_pruner
 deployment_write_owned "${managed_files[@]}"
-deployment_commit
+printf '%s\n' "$CERT_DIR" > "$DEPLOYMENT/cert-directory"
+XUIDB="$live_database"
+python3 "$LIB_DIR/panel_db.py" target
+deployment_install_database
+sync -f /etc /usr/local "$STATE_DIR" "$(dirname "$XHTTP_CONFIG_PATH")"
+deployment_phase "$DEPLOYMENT" activating
+deployment_activate "$DEPLOYMENT"
 msg_ok "Deployment complete. Credentials and client links: $STATE_DIR/credentials"
 printf 'xHTTP client configuration: %s\n' "$XHTTP_CONFIG_PATH"
 if [[ "$SSH_PORT_EXPLICIT" == y ]]; then ssh_migration_setup "$SSH_PORT"; fi
